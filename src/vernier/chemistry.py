@@ -224,24 +224,42 @@ def _trim_umi_span_pcr_dup(
 
     if n_pairs < 20:
         return u0, u1
-    a_dup = np.where(tot > 0, same / np.maximum(1.0, tot), 0.25)
+    a_dup = np.where(tot > 0, same / np.maximum(1.0, tot), np.nan)
     if grow_right:
-        hi = float(np.median(a_dup[4 : min(span_len, 8)]))
+        w0, w1 = 4, min(span_len, 8)
+        obs_win = a_dup[w0:w1][tot[w0:w1] > 0]
+        if obs_win.size == 0:
+            return u0, u1
+        hi = float(np.median(obs_win))
         if hi < 0.70:
             return u0, u1
         thr = max(0.55, 0.5 * (0.25 + hi))
-        k_end = 4
-        while k_end < span_len and a_dup[k_end] >= thr:
-            k_end += 1
-        return u0, u0 + k_end
-    hi = float(np.median(a_dup[max(0, span_len - 8) : span_len - 4]))
+        last_good = 4
+        for k in range(4, span_len):
+            if tot[k] <= 0:
+                continue
+            if a_dup[k] >= thr:
+                last_good = k + 1
+            else:
+                break
+        return u0, u0 + last_good
+    w0, w1 = max(0, span_len - 8), span_len - 4
+    obs_win = a_dup[w0:w1][tot[w0:w1] > 0]
+    if obs_win.size == 0:
+        return u0, u1
+    hi = float(np.median(obs_win))
     if hi < 0.70:
         return u0, u1
     thr = max(0.55, 0.5 * (0.25 + hi))
-    k_start = span_len - 4
-    while k_start > 0 and a_dup[k_start - 1] >= thr:
-        k_start -= 1
-    return u0 + k_start, u1
+    last_good = span_len - 4
+    for k in range(span_len - 5, -1, -1):
+        if tot[k] <= 0:
+            continue
+        if a_dup[k] >= thr:
+            last_good = k
+        else:
+            break
+    return u0 + last_good, u1
 
 
 def _detect_conserved_motifs(seqs: Sequence[str], k: int = 10, min_frac: float = 0.20):
