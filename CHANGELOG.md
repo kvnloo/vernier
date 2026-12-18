@@ -2,6 +2,13 @@
 
 All notable changes to VERNIER. Numbers come from the README, release notes, and [`benchmarks/numbers.json`](benchmarks/numbers.json).
 
+## v0.4.4 — 2026-12-18
+
+- Normalized FASTQ sequence bases to uppercase in native `GzFastqReader` (leaving quality strings untouched; #2, @birnayt).
+- Stripped only sequence/compression suffixes in `file_stem()` (case-insensitive `.gz`/`.bgz` + `.fastq`/`.fq`/`.fasta`/`.fa`, preserving dotfiles and dotted parent directories). **Compatibility note:** `obs_names` for dotted plate/sample filenames now preserve the full dotted stem (e.g., `plate1.A01_R1` instead of silently collapsing to `plate1`; #3, @birnayt).
+- Added edit-1 deduplication and order-invariant tie-breaking for fallback UMIs (`>28 bp` or non-ACGT) via lazy hash lookups, leaving standard `<=28 bp` ACGT chemistries unchanged (#4, @birnayt).
+- Skipped unobserved `tot[k] == 0` interior dead-cycle positions in `_trim_umi_span_pcr_dup()` while trimming leading/trailing `'N'` runs unconditionally (#5, @birnayt).
+
 ## v0.4.3 (2026-12-17)
 
 - Dual-reference EM-unbiased Bhattacharyya ambient cell-caller refinement (Stage 6b, identical C++20/Python, zero UMI cutoff, zero RNG): eliminates 1D Zipf over-calling on deep high-ambient snRNA nuclear-soup plateaus (`489,498 -> 85,998` droplets across 6 SRA snRNA libraries at `97.8%` author recall, `93.0%–99.9%` per library; `2.25%` of author cells inside the soup UMI band pruned).

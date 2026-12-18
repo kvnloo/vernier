@@ -1,7 +1,7 @@
 """VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper & Quantifier."""
 from __future__ import annotations
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 
 from .chemistry import ChemistrySpec, infer_chemistry
 from .seqspec_io import export_seqspec, load_seqspec
