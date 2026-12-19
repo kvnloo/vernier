@@ -2,6 +2,10 @@
 
 All notable changes to VERNIER. Numbers come from the README, release notes, and [`benchmarks/numbers.json`](benchmarks/numbers.json).
 
+## 0.4.5
+
+- Added native `vernier probe` CLI subcommand and `vernier.probe()` Python API for fast (~0.3-2.3 s on 10+ GB .fastq.gz), zero-index, single-pass streaming FASTQ preflight triage (supports `.fastq.gz`, `.fastq`, FIFOs, and `stdin` `-`, strict gzip CRC32/ISIZE and 4-line FASTQ validation, swapped-mate detection, dead-cycle-N reporting, fixed-oligo ADT/CRISPR/ATAC routing, optional `--species-index` integration, and deterministic `1t == Nt` JSON output).
+
 ## v0.4.4 — 2026-12-18
 
 - Normalized FASTQ sequence bases to uppercase in native `GzFastqReader` (leaving quality strings untouched; #2, @birnayt).

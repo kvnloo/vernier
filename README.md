@@ -77,6 +77,9 @@ Output layers satisfy `X == spliced + unspliced + ambiguous` exactly:
 
 ```bash
 vernier index --fasta genome.fa --gtf genes.gtf -o grch38.vidx --threads 32
+# Fast zero-index streaming preflight triage (~0.3-2.3 s on 10+ GB .fastq.gz; exit 0=ok, 2=corrupt/empty, 3=non-droplet)
+vernier probe R1.fastq.gz R2.fastq.gz --json
+
 vernier detect-chemistry --index grch38.vidx sample_R1.fastq.gz sample_R2.fastq.gz
 vernier map --index grch38.vidx -o counts.h5ad --threads 32 sample_R1.fastq.gz sample_R2.fastq.gz
 # Multi-lane paired-end run

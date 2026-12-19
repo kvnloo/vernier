@@ -2,9 +2,6 @@
 from __future__ import annotations
 import argparse
 import json
-from .chemistry import infer_chemistry
-from .seqspec_io import export_seqspec
-from .pipeline import Vernier
 
 
 def _parse_cli_fastqs(fastqs: list[str], r1: list[str] | None = None, r2: list[str] | None = None):
@@ -41,6 +38,15 @@ def main(argv=None) -> int:
     p_det.add_argument("--export-seqspec", default=None, help="Write detected chemistry to a seqspec YAML file")
     p_det.add_argument("fastqs", nargs="+")
 
+    p_prb = sub.add_parser("probe", help="Fast zero-index streaming FASTQ preflight triage (exit 0=ok, 2=corrupt/empty, 3=non-droplet)")
+    p_prb.add_argument("--max-reads", type=int, default=100000, help="Maximum reads/pairs to inspect before early stop (default: 100000)")
+    p_prb.add_argument("--species-index", default=None, help="Optional LITTORAL species index for fast sampled species verification")
+    p_prb.add_argument("-t", "--threads", type=int, default=1, help="Threads for optional species verification (output is 1t==Nt deterministic)")
+    p_prb.add_argument("--json", action="store_true", help="Emit structured JSON output (always enabled for machine triage)")
+    p_prb.add_argument("--r1", nargs="+", default=None, help="Multi-lane Read 1 FASTQ files (paired with --r2)")
+    p_prb.add_argument("--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
+    p_prb.add_argument("fastqs", nargs="*", help="Input FASTQ file(s), gzipped/plain, or `-` for stdin")
+
     p_map = sub.add_parser("map", help="Zero-flag splice-aware alignment and coupled per-cell quantification to AnnData (.h5ad)")
     p_map.add_argument("--index", required=True)
     p_map.add_argument("-o", "--output", required=True, help="Output .h5ad path")
@@ -57,15 +63,42 @@ def main(argv=None) -> int:
 
     args = p.parse_args(argv)
     if args.cmd == "index":
+        from .pipeline import Vernier
         v = Vernier.from_reference(args.fasta, args.gtf, n_threads=args.threads, save_index_path=args.output)
         print(json.dumps(v.stats(), indent=2))
+    elif args.cmd == "probe":
+        from ._probe import EXIT_CORRUPT, probe
+        try:
+            fq_arg = _parse_cli_fastqs(args.fastqs, args.r1, args.r2)
+            res = probe(
+                fq_arg,
+                max_reads=args.max_reads,
+                threads=args.threads,
+                species_index=args.species_index,
+            )
+        except (ValueError, ImportError, FileNotFoundError) as exc:
+            err_res = {
+                "status": "truncated_or_corrupt",
+                "exit_code": EXIT_CORRUPT,
+                "error": str(exc),
+                "termination_reason": "invalid_arguments",
+                "recommended_action": "quarantine_truncated",
+            }
+            print(json.dumps(err_res, indent=2))
+            return EXIT_CORRUPT
+        print(json.dumps(res, indent=2))
+        return int(res["exit_code"])
     elif args.cmd == "detect-chemistry":
+        from .chemistry import infer_chemistry
+        from .pipeline import Vernier
+        from .seqspec_io import export_seqspec
         idx = Vernier.load_index(args.index).index if args.index else None
         spec = infer_chemistry(args.fastqs, native_index=idx)
         if args.export_seqspec:
             export_seqspec(spec, args.fastqs, args.export_seqspec)
         print(json.dumps(spec.to_dict(), indent=2))
     elif args.cmd == "map":
+        from .pipeline import Vernier
         fq_arg = _parse_cli_fastqs(args.fastqs, args.r1, args.r2)
         v = Vernier.load_index(args.index, n_threads=args.threads)
         adata = v.map_and_quantify(

@@ -582,8 +582,35 @@ def infer_chemistry(
     if len(paths) == 2:
         s0_p, s1_p, skipped_n_head = _read_fq_paired_sample(paths[0], paths[1], max_pilot_reads)
         streams = [s0_p, s1_p]
+        grow_cb = lambda gn: _read_fq_paired_sample(paths[0], paths[1], gn)[:2]
     else:
         streams = [_read_fq_sample(paths[0], max_pilot_reads)]
+        grow_cb = None
+    first_paths = [p[0] if isinstance(p, list) else p for p in paths]
+    return infer_chemistry_from_streams(
+        streams,
+        native_index=native_index,
+        max_pilot_reads=max_pilot_reads,
+        first_paths=first_paths,
+        skipped_n_head=skipped_n_head,
+        is_multi_file=is_multi_file,
+        grow_paired_cb=grow_cb,
+    )
+
+
+def infer_chemistry_from_streams(
+    streams: list[list[str]],
+    native_index=None,
+    max_pilot_reads: int = 10000,
+    *,
+    first_paths: Sequence[Path] | None = None,
+    skipped_n_head: bool = False,
+    is_multi_file: bool = False,
+    grow_paired_cb=None,
+) -> ChemistrySpec:
+    """Auto-detect single-cell chemistry directly from pre-loaded pilot read streams (zero file re-open)."""
+    if not (1 <= len(streams) <= 2):
+        raise ValueError(f"Expected 1 or 2 FASTQ streams, got {len(streams)}")
     med_lens = [int(np.median([len(s) for s in st])) if st else 0 for st in streams]
 
     # Measure genomic mappability via NativeIndex if supplied, else length+sequence diversity heuristic
@@ -596,9 +623,16 @@ def infer_chemistry(
                     tp = Path(_td) / f"probe_{si}.fq"
                     tp.write_text("".join(f"@p{k}\n{seq}\n+\n{'I'*len(seq)}\n" for k, seq in enumerate(st[:400])))
                     map_rates.append(native_index.probe_mappability(tp, 400))
-        else:
-            first_paths = [p[0] if isinstance(p, list) else p for p in paths]
+        elif first_paths is not None:
             map_rates = [native_index.probe_mappability(p, 400) for p in first_paths]
+        else:
+            import tempfile
+            map_rates = []
+            with tempfile.TemporaryDirectory() as _td:
+                for si, st in enumerate(streams):
+                    tp = Path(_td) / f"probe_{si}.fq"
+                    tp.write_text("".join(f"@p{k}\n{seq}\n+\n{'I'*len(seq)}\n" for k, seq in enumerate(st[:400])))
+                    map_rates.append(native_index.probe_mappability(tp, 400))
         stream_scores = list(map_rates)
     else:
         map_rates = []
@@ -756,22 +790,53 @@ def infer_chemistry(
     # -------------------------------------------------------------------------
     # CASE 2: Paired-end reads (10x v2/v3/5', untrimmed 150x150 R1, Drop-seq, Parse, inDrop, Smart-seq2, swapped SRA!)
     # -------------------------------------------------------------------------
+    def _has_5p_droplet_boundary(cand_s: int) -> bool:
+        Lc = min(med_lens[cand_s], 48)
+        st_a = streams[cand_s]
+        st_b = streams[1 - cand_s]
+        if Lc < 16 or not st_a:
+            return False
+        # Leave-top-1-prefix-out structural invariance (zero new thresholds):
+        # a single conserved 5' Smart-seq3 tag disappears when the single most common 8-bp 5' prefix
+        # is removed, whereas a genuine multi-cell droplet barcode retains its 5' CB + separator/UMI drop.
+        p5_counts = Counter(s[:8] for s in st_a if len(s) >= 8 and "N" not in s[:8])
+        if p5_counts:
+            top_p5 = p5_counts.most_common(1)[0][0]
+            rem_a, rem_b = [], []
+            for a, b in zip(st_a, st_b):
+                if len(a) < 8 or sum(x != y for x, y in zip(a[:8], top_p5)) > 1:
+                    rem_a.append(a)
+                    rem_b.append(b)
+            if len(rem_a) < 40:
+                return False
+        else:
+            rem_a, rem_b = st_a, st_b
+        Hc, _ = _pos_entropy_and_cov(rem_a, Lc)
+        ag_c, np_c = _cross_locus_agreement(rem_a, rem_b, Lc, Hc, anchor_win=8, return_stats=True)
+        n_cb_pos = int(np.sum((Hc >= 1.2) & (ag_c > 0.55)))
+        if np_c < 25 or not (10 <= n_cb_pos <= 26):
+            return False
+        cb_prefix = max(8, min(Lc - 1, n_cb_pos))
+        cb_ag_5p = float(np.mean(ag_c[:min(cb_prefix, 12)]))
+        if cb_ag_5p <= 0.60:
+            return False
+        has_const_sep = bool(np.any(Hc[cb_prefix:Lc] < 1.1))
+        umi_hi = min(Lc, cb_prefix + 8)
+        has_umi_drop = (
+            (umi_hi > cb_prefix)
+            and float(np.mean(Hc[:min(cb_prefix, 12)])) >= 1.2
+            and float(np.mean(ag_c[cb_prefix:umi_hi])) < 0.5 * (0.25 + cb_ag_5p)
+        )
+        return has_const_sep or has_umi_drop
+
+    comb_cands: list[int] = []
     if stream_scores[0] > 0.40 and stream_scores[1] > 0.40:
-        # Both mates map to genome — could be Smart-seq2 OR untrimmed 150x150 10x where R1 carries CB+UMI+TSO/polyT+cDNA!
-        # Check the first 48 bp of BOTH mates for a structured cell-barcode block BEFORE declaring paired_no_cb!
+        # Both mates map / have high diversity — check for an untrimmed 5'-anchored multi-cell droplet R1
+        # (verified via leave-top-1-prefix-out invariance), then Smart-seq3 5'-UMI tag, then internal
+        # split-pool linkers flanked by variable barcode blocks, else paired_no_cb.
         found_cb_stream = None
         for cand_s in (0, 1):
-            Lc = min(med_lens[cand_s], 48)
-            if Lc < 16:
-                continue
-            Hc, _ = _pos_entropy_and_cov(streams[cand_s], Lc)
-            ag_c, np_c = _cross_locus_agreement(streams[cand_s], streams[1 - cand_s], Lc, Hc, anchor_win=8, return_stats=True)
-            n_cb_pos = int(np.sum((Hc >= 1.2) & (ag_c > 0.55)))
-            # Genuine untrimmed barcoded R1 has a 5'-anchored CB block followed by a constant separator/TSO/polyT (H < 1.1)
-            cb_prefix = max(8, min(Lc - 1, n_cb_pos))
-            has_const_sep = bool(np.any(Hc[cb_prefix:Lc] < 1.1))
-            starts_5p = float(np.mean(ag_c[:min(cb_prefix, 12)])) > 0.60
-            if np_c >= 40 and 10 <= n_cb_pos <= 26 and starts_5p and has_const_sep:
+            if _has_5p_droplet_boundary(cand_s):
                 found_cb_stream = cand_s
                 break
         if found_cb_stream is None:
@@ -785,15 +850,27 @@ def infer_chemistry(
                         cb_len=0, umi_len=u_len, anchor_seq=f"{tag_s}|{sp_s}",
                         pilot_reads=len(streams[0]), map_rates=map_rates,
                     )
-            return ChemistrySpec(
-                mode="paired_no_cb", cb_stream=None, cdna_stream="paired",
-                cb_spans=[], umi_span=None, cb_len=0, umi_len=0,
-                pilot_reads=len(streams[0]), map_rates=map_rates,
-            )
-        cb_stream = found_cb_stream
+            for cand_s in (0, 1):
+                Lf = min(med_lens[cand_s], 90)
+                if Lf >= 36 and streams[cand_s]:
+                    Hf, _ = _pos_entropy_and_cov(streams[cand_s], Lf)
+                    low_pos = [p for p in range(8, Lf) if Hf[p] < 0.80]
+                    var_pos = [p for p in range(Lf) if Hf[p] >= 1.2]
+                    if len(low_pos) >= 12 and len(var_pos) >= 16 and var_pos[0] < low_pos[0] and var_pos[-1] > low_pos[-1]:
+                        comb_cands.append(cand_s)
+            if not comb_cands:
+                return ChemistrySpec(
+                    mode="paired_no_cb", cb_stream=None, cdna_stream="paired",
+                    cb_spans=[], umi_span=None, cb_len=0, umi_len=0,
+                    pilot_reads=len(streams[0]), map_rates=map_rates,
+                )
+        cb_stream = found_cb_stream if found_cb_stream is not None else comb_cands[0]
         cdna_stream = 1 - cb_stream
     else:
-        cb_stream = 0 if stream_scores[0] < stream_scores[1] else 1
+        if stream_scores[0] != stream_scores[1]:
+            cb_stream = 0 if stream_scores[0] < stream_scores[1] else 1
+        else:
+            cb_stream = 0 if med_lens[0] <= med_lens[1] else 1
         cdna_stream = 1 - cb_stream
 
     def _infer_paired_for_orientation(cb_idx: int, max_len: int = 90) -> ChemistrySpec | None:
@@ -805,9 +882,9 @@ def infer_chemistry(
             return None
         H_chk, _ = _pos_entropy_and_cov(st_cb, L_check)
         _, np_init = _cross_locus_agreement(st_cb, st_cdna, L_check, H_chk, anchor_win=8, return_stats=True)
-        if np_init < 120 and len(st_cb) >= max_pilot_reads:
+        if np_init < 120 and len(st_cb) >= max_pilot_reads and grow_paired_cb is not None:
             for grow_n in (64000, 160000):
-                s0_g, s1_g, _ = _read_fq_paired_sample(paths[0], paths[1], grow_n)
+                s0_g, s1_g = grow_paired_cb(grow_n)
                 s_cb_g, s_cd_g = (s0_g, s1_g) if cb_idx == 0 else (s1_g, s0_g)
                 st_cb, st_cdna = s_cb_g, s_cd_g
                 H_chk, _ = _pos_entropy_and_cov(s_cb_g, L_check)
@@ -849,15 +926,21 @@ def infer_chemistry(
                 if len(lr_s) >= l_end + l_var_len and len(rf_s) >= r_end + 8:
                     var_seqs.append(lr_s[l_end : l_end + l_var_len][::-1] + rf_s[r_end:])
                     var_cdnas.append(c)
-            Lv = int(np.median([len(x) for x in var_seqs]))
-            clean = [(x[:Lv], c) for x, c in zip(var_seqs, var_cdnas) if len(x) >= Lv]
-            c_seqs = [x for x, _ in clean]
-            c_cdnas = [c for _, c in clean]
-            Hv, _ = _pos_entropy_and_cov(c_seqs, Lv)
-            agree = _cross_locus_agreement(c_seqs, c_cdnas, Lv, Hv, anchor_win=8)
-            is_cb = (Hv >= 1.2) & (agree > 0.50)
-            cb_len_s = int(np.sum(is_cb))
-            umi_len_s = int(np.sum((Hv >= 1.2) & (~is_cb)))
+            if len(var_seqs) < 20:
+                c_seqs, c_cdnas, Lv = [], [], 0
+            else:
+                Lv = int(np.median([len(x) for x in var_seqs]))
+                clean = [(x[:Lv], c) for x, c in zip(var_seqs, var_cdnas) if len(x) >= Lv]
+                c_seqs = [x for x, _ in clean]
+                c_cdnas = [c for _, c in clean]
+            if len(c_seqs) >= 20 and Lv >= 8:
+                Hv, _ = _pos_entropy_and_cov(c_seqs, Lv)
+                agree = _cross_locus_agreement(c_seqs, c_cdnas, Lv, Hv, anchor_win=8)
+                is_cb = (Hv >= 1.2) & (agree > 0.50)
+                cb_len_s = int(np.sum(is_cb))
+                umi_len_s = int(np.sum((Hv >= 1.2) & (~is_cb)))
+            else:
+                cb_len_s, umi_len_s = 0, 0
             if cb_len_s > 0:
                 r_cb_len = max(0, cb_len_s - l_var_len)
                 a_spec = f"{anc}:{l_end}:{l_var_len}:{r_end}:{r_cb_len}:{umi_len_s}"
@@ -931,14 +1014,30 @@ def infer_chemistry(
             map_rates=map_rates,
         )
 
+    if comb_cands:
+        for cand_s in comb_cands:
+            spec_c = _infer_paired_for_orientation(cand_s)
+            if spec_c is not None and spec_c.mode == "combinatorial" and len(spec_c.cb_spans) >= 2:
+                return spec_c
+        return ChemistrySpec(
+            mode="paired_no_cb", cb_stream=None, cdna_stream="paired",
+            cb_spans=[], umi_span=None, cb_len=0, umi_len=0,
+            pilot_reads=len(streams[0]), map_rates=map_rates,
+        )
+
     spec = _infer_paired_for_orientation(cb_stream)
+    alt_cb = 1 - cb_stream
     if spec is not None:
+        if native_index is None and spec.umi_len == 0 and spec.cb_len > 36 and streams[alt_cb]:
+            spec_alt_full = _infer_paired_for_orientation(alt_cb)
+            if (
+                spec_alt_full is not None
+                and 0 < spec_alt_full.cb_len <= 36
+                and spec_alt_full.umi_len > 0
+            ):
+                return spec_alt_full
         return spec
 
-    # If the lower-mappability mate yielded cb_len == 0 (e.g. an N-corrupted Illumina edge tile at file head
-    # caused the true cDNA mate to map at 0%), check the other mate ONLY if it satisfies the same strict
-    # 5'-anchored structured-barcode + conserved-separator invariant used for untrimmed barcoded R1 reads.
-    alt_cb = 1 - cb_stream
     L_alt = min(med_lens[alt_cb], 48)
     if L_alt >= 16 and streams[alt_cb]:
         spec_alt = _infer_paired_for_orientation(alt_cb, max_len=48)
@@ -948,11 +1047,9 @@ def infer_chemistry(
             and len(spec_alt.cb_spans) == 1
             and spec_alt.cb_spans[0][0] == 0
             and 10 <= spec_alt.cb_len <= 26
+            and _has_5p_droplet_boundary(alt_cb)
         ):
-            H_alt, _ = _pos_entropy_and_cov(streams[alt_cb], L_alt)
-            cb_end = min(L_alt - 1, spec_alt.cb_spans[0][1])
-            if bool(np.any(H_alt[cb_end:L_alt] < 1.1)):
-                return spec_alt
+            return spec_alt
 
     raise ValueError(
         "VERNIER blind chemistry detection could not identify a cell barcode span in the technical read "

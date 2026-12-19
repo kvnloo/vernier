@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 import numpy as np
-import scipy.sparse as sp
 
 
 def _find_or_compile_lib() -> Path:
@@ -149,6 +148,13 @@ def get_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_int),
     ]
+    lib.vernier_free_cstr.argtypes = [ctypes.c_void_p]
+    lib.vernier_free_cstr.restype = None
+    lib.vernier_probe_fastqs.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.vernier_probe_fastqs.restype = ctypes.c_int
     _LIB = lib
     return lib
 
@@ -293,6 +299,7 @@ class NativeIndex:
         n = int(n_obs.value)
         cells = obs_blob.value.decode().splitlines() if (n > 0 and obs_blob.value) else []
 
+        import scipy.sparse as sp
         def pull_csr(which: int) -> sp.csr_matrix:
             nr, nc, nnz = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint64()
             ip = ctypes.POINTER(ctypes.c_int64)()
@@ -431,3 +438,44 @@ class NativeIndex:
             if td_ctx is not None:
                 td_ctx.cleanup()
 
+
+def probe_fastqs_native(
+    r1_paths: list[str],
+    r2_paths: list[str] | None = None,
+    max_reads: int = 100000,
+    pilot_cap: int = 15000,
+) -> tuple[dict, list[list[str]]]:
+    """Stream up to `max_reads` records via native C++ GzFastqReader with zero index loaded."""
+    lib = get_lib()
+    p1_b = "\n".join(str(p) for p in r1_paths).encode()
+    p2_b = ("\n".join(str(p) for p in r2_paths)).encode() if r2_paths else b""
+    stats_ptr = ctypes.c_void_p()
+    pilot_ptr = ctypes.c_void_p()
+    try:
+        lib.vernier_probe_fastqs(
+            p1_b, p2_b, int(max_reads), int(pilot_cap),
+            ctypes.byref(stats_ptr), ctypes.byref(pilot_ptr),
+        )
+        stats_raw = ctypes.cast(stats_ptr, ctypes.c_char_p).value if stats_ptr.value else b"{}"
+        pilot_raw = ctypes.cast(pilot_ptr, ctypes.c_char_p).value if pilot_ptr.value else b""
+        stats = json.loads(stats_raw.decode("utf-8"))
+        pilot_txt = pilot_raw.decode("utf-8")
+    finally:
+        if stats_ptr.value:
+            lib.vernier_free_cstr(stats_ptr)
+        if pilot_ptr.value:
+            lib.vernier_free_cstr(pilot_ptr)
+
+    is_paired = bool(stats.get("is_paired", False))
+    if not pilot_txt:
+        return stats, ([[], []] if is_paired else [[]])
+    if is_paired:
+        s0: list[str] = []
+        s1: list[str] = []
+        for ln in pilot_txt.splitlines():
+            if "\t" in ln:
+                a, b = ln.split("\t", 1)
+                s0.append(a)
+                s1.append(b)
+        return stats, [s0, s1]
+    return stats, [pilot_txt.splitlines()]

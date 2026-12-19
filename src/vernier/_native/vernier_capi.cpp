@@ -22,12 +22,23 @@ static bool is_non_seekable_path(const std::string& path) {
 using namespace vernier;
 
 static std::string json_escape(const std::string& s) {
+    static constexpr char HEX[] = "0123456789abcdef";
     std::string o; o.reserve(s.size() + 8);
     for (char c : s) {
-        if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back(c); }
-        else if (c == '\n') o += "\\n";
-        else if (c == '\r') o += "\\r";
-        else o.push_back(c);
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc == '"' || uc == '\\') { o.push_back('\\'); o.push_back(c); }
+        else if (uc == '\b') o += "\\b";
+        else if (uc == '\f') o += "\\f";
+        else if (uc == '\n') o += "\\n";
+        else if (uc == '\r') o += "\\r";
+        else if (uc == '\t') o += "\\t";
+        else if (uc < 0x20) {
+            o += "\\u00";
+            o.push_back(HEX[(uc >> 4) & 0xF]);
+            o.push_back(HEX[uc & 0xF]);
+        } else {
+            o.push_back(c);
+        }
     }
     return o;
 }
@@ -198,6 +209,83 @@ struct GzFastqReader {
 
     bool next_read(std::string& id, std::string& seq, std::string& qual) {
         return next_read_fast(true, true, id, seq, qual);
+    }
+
+    // Strict 4-line FASTQ validation used by vernier_probe_fastqs (validates '@' header,
+    // printable ASCII nucleotide sequence, '+' separator, and printable Phred quality of equal length).
+    bool next_read_strict(std::string& id, std::string& seq, std::string& qual) {
+        if (!getline(id)) return false;
+        if (id.empty() || id[0] != '@') {
+            throw std::runtime_error("Malformed FASTQ header (expected '@' prefix)");
+        }
+        for (char c : id) {
+            unsigned char uc = static_cast<unsigned char>(c);
+            if ((uc < 0x20 && uc != '\t') || uc >= 0x7F) {
+                throw std::runtime_error("Malformed FASTQ header (non-ASCII or control byte)");
+            }
+        }
+        if (!getline(seq)) {
+            throw std::runtime_error("Truncated FASTQ record (missing sequence line)");
+        }
+        if (seq.empty()) {
+            throw std::runtime_error("Malformed FASTQ record (empty sequence line)");
+        }
+        for (char& c : seq) {
+            unsigned char uc = static_cast<unsigned char>(c);
+            if (uc >= 'a' && uc <= 'z') {
+                uc = static_cast<unsigned char>(uc - ('a' - 'A'));
+                c = static_cast<char>(uc);
+            }
+            if (!((uc >= 'A' && uc <= 'Z') || uc == '.' || uc == '-')) {
+                throw std::runtime_error("Malformed FASTQ sequence (non-nucleotide or binary byte)");
+            }
+        }
+        std::string plus;
+        if (!getline(plus)) {
+            throw std::runtime_error("Truncated FASTQ record (missing '+' separator line)");
+        }
+        if (plus.empty() || plus[0] != '+') {
+            throw std::runtime_error("Malformed FASTQ separator (expected '+' prefix)");
+        }
+        for (char c : plus) {
+            unsigned char uc = static_cast<unsigned char>(c);
+            if ((uc < 0x20 && uc != '\t') || uc >= 0x7F) {
+                throw std::runtime_error("Malformed FASTQ separator (non-ASCII or control byte)");
+            }
+        }
+        if (!getline(qual)) {
+            throw std::runtime_error("Truncated FASTQ record (missing quality line)");
+        }
+        if (qual.size() != seq.size()) {
+            throw std::runtime_error("Malformed FASTQ record (quality length != sequence length)");
+        }
+        for (char c : qual) {
+            unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 0x21 || uc > 0x7E) {
+                throw std::runtime_error("Malformed FASTQ quality (non-printable Phred byte)");
+            }
+        }
+        return true;
+    }
+
+    // Verify whether the reader is cleanly at EOF (or has buffered unread bytes).
+    // For gzip streams whose decompressed buffer is exhausted right at an early-stop boundary,
+    // triggers one fill_buf() so a truncated gzip trailer at read N is detected immediately.
+    bool check_eof_at_limit(bool allow_blocking_peek) {
+        if (pos < len) return false;
+        if (is_gz) {
+            if (gz_stream_ended) return true;
+            if (!allow_blocking_peek) return false;
+            size_t r = fill_buf();
+            if (r == 0) return true;
+            pos = 0; len = r;
+            return false;
+        }
+        if (!allow_blocking_peek) return std::feof(fp) != 0;
+        size_t r = fill_buf();
+        if (r == 0) return true;
+        pos = 0; len = r;
+        return false;
     }
 };
 
@@ -1832,6 +1920,307 @@ void vernier_clear_quant(void* h) {
     vh->last_qr = QuantResult{};
     vh->last_obs_blob.clear();
     vh->last_obs_blob.shrink_to_fit();
+}
+
+
+void vernier_free_cstr(char* p) {
+    std::free(p);
+}
+
+static char* dup_cstr(const std::string& s) {
+    char* out = static_cast<char*>(std::malloc(s.size() + 1));
+    if (!out) return nullptr;
+    std::memcpy(out, s.data(), s.size() + 1);
+    return out;
+}
+
+// Single-pass streaming FASTQ preflight probe (works on .fastq.gz, .fastq, FIFOs, and stdin "-").
+// Reads at most max_reads records/pairs, strictly validates zlib CRC32/ISIZE and 4-line FASTQ
+// structure, computes exact read-length quantiles & dead-cycle-N positions, and returns sampled
+// pilot reads in memory so Python chemistry inference never reopens the stream.
+int vernier_probe_fastqs(
+    const char* r1_paths_nl,
+    const char* r2_paths_nl,
+    uint64_t max_reads,
+    uint64_t pilot_cap,
+    char** stats_json_out,
+    char** pilot_blob_out
+) {
+    if (stats_json_out) *stats_json_out = nullptr;
+    if (pilot_blob_out) *pilot_blob_out = nullptr;
+    if (max_reads == 0) max_reads = 100000;
+    if (pilot_cap == 0) pilot_cap = 15000;
+    pilot_cap = std::min<uint64_t>(pilot_cap, 200000);
+
+    auto split_nl = [](const char* s) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        if (!s || !*s) return out;
+        std::string cur;
+        for (const char* p = s; *p; ++p) {
+            if (*p == '\n') {
+                if (!cur.empty()) out.push_back(cur);
+                cur.clear();
+            } else {
+                cur.push_back(*p);
+            }
+        }
+        if (!cur.empty()) out.push_back(cur);
+        return out;
+    };
+
+    const std::vector<std::string> r1_paths = split_nl(r1_paths_nl);
+    const std::vector<std::string> r2_paths = split_nl(r2_paths_nl);
+    const bool is_paired = !r2_paths.empty();
+
+    static constexpr size_t MAX_CYCLE_TRACK = 200;
+    struct StreamAcc {
+        bool saw_gzip = false;
+        bool saw_plain = false;
+        uint64_t total_bases = 0;
+        uint64_t total_n = 0;
+        std::vector<uint32_t> lens;
+        uint64_t cyc_cov[MAX_CYCLE_TRACK]{};
+        uint64_t cyc_n[MAX_CYCLE_TRACK]{};
+
+        void observe(const std::string& seq) {
+            const size_t L = seq.size();
+            lens.push_back(static_cast<uint32_t>(L));
+            total_bases += L;
+            const size_t lim = std::min(L, MAX_CYCLE_TRACK);
+            for (size_t i = 0; i < lim; ++i) {
+                cyc_cov[i]++;
+                if (seq[i] == 'N') { cyc_n[i]++; total_n++; }
+            }
+            for (size_t i = lim; i < L; ++i) {
+                if (seq[i] == 'N') total_n++;
+            }
+        }
+    };
+
+    auto is_clean_seq = [](const std::string& s) -> bool {
+        if (s.empty()) return false;
+        size_t n_cnt = 0;
+        for (char c : s) if (c == 'N') n_cnt++;
+        return n_cnt * 5 <= s.size();
+    };
+
+    StreamAcc acc0, acc1;
+    uint64_t reads_inspected = 0;
+    bool header_ok = true;
+    bool ok = true;
+    bool file_not_found = false;
+    bool gzip_corrupt = false;
+    bool saw_skipped_n = false;
+    std::string term_reason = "eof_clean";
+    std::string err_msg;
+
+    std::vector<std::string> clean_s0, clean_s1, raw_s0, raw_s1;
+
+    auto format_stream_json = [](const StreamAcc& a) -> std::string {
+        uint32_t lmin = 0, lp10 = 0, lmed = 0, lp90 = 0, lmax = 0;
+        if (!a.lens.empty()) {
+            std::vector<uint32_t> sl = a.lens;
+            std::sort(sl.begin(), sl.end());
+            const size_t n = sl.size();
+            lmin = sl.front();
+            lmax = sl.back();
+            lp10 = sl[static_cast<size_t>((n - 1) * 0.10)];
+            lmed = sl[n / 2];
+            lp90 = sl[static_cast<size_t>((n - 1) * 0.90)];
+        }
+        const double n_frac = (a.total_bases > 0) ? (double(a.total_n) / double(a.total_bases)) : 0.0;
+        const size_t check_lim = std::min<size_t>(lmed > 0 ? lmed : 0, MAX_CYCLE_TRACK);
+        std::string dc = "[";
+        bool first = true;
+        for (size_t i = 0; i < check_lim; ++i) {
+            if (a.cyc_cov[i] > 0 && double(a.cyc_n[i]) / double(a.cyc_cov[i]) >= 0.50) {
+                if (!first) dc += ",";
+                dc += std::to_string(i);
+                first = false;
+            }
+        }
+        dc += "]";
+        std::ostringstream oss;
+        oss << "{\"is_gzip\":" << (a.saw_gzip ? "true" : "false")
+            << ",\"min\":" << lmin
+            << ",\"p10\":" << lp10
+            << ",\"median\":" << lmed
+            << ",\"p90\":" << lp90
+            << ",\"max\":" << lmax
+            << ",\"n_fraction\":" << n_frac
+            << ",\"dead_cycles\":" << dc << "}";
+        return oss.str();
+    };
+
+    try {
+        const size_t cap_r = static_cast<size_t>(std::min<uint64_t>(pilot_cap, max_reads));
+        clean_s0.reserve(cap_r);
+        raw_s0.reserve(cap_r);
+        if (is_paired) { clean_s1.reserve(cap_r); raw_s1.reserve(cap_r); }
+        size_t stdin_cnt = 0;
+        for (const auto& p : r1_paths) if (p == "-") stdin_cnt++;
+        for (const auto& p : r2_paths) if (p == "-") stdin_cnt++;
+        if (stdin_cnt > 1) {
+            ok = false;
+            header_ok = false;
+            term_reason = "truncated_or_corrupt";
+            err_msg = "Cannot read multiple FASTQ streams from stdin ('-')";
+        } else if (r1_paths.empty() || (is_paired && r1_paths.size() != r2_paths.size())) {
+            ok = false;
+            header_ok = false;
+            term_reason = "truncated_or_corrupt";
+            err_msg = "Invalid input FASTQ list";
+        } else {
+            bool hit_limit = false;
+            for (size_t fi = 0; fi < r1_paths.size() && ok && !hit_limit; ++fi) {
+                const bool non_seek0 = is_non_seekable_path(r1_paths[fi]);
+                const bool non_seek1 = is_paired ? is_non_seekable_path(r2_paths[fi]) : false;
+                if (!non_seek0 && r1_paths[fi] != "-") {
+                    struct stat st{};
+                    if (::stat(r1_paths[fi].c_str(), &st) != 0) {
+                        file_not_found = true;
+                        throw std::runtime_error("Cannot open FASTQ: " + r1_paths[fi]);
+                    }
+                }
+                if (is_paired && !non_seek1 && r2_paths[fi] != "-") {
+                    struct stat st{};
+                    if (::stat(r2_paths[fi].c_str(), &st) != 0) {
+                        file_not_found = true;
+                        throw std::runtime_error("Cannot open FASTQ: " + r2_paths[fi]);
+                    }
+                }
+                GzFastqReader f0(r1_paths[fi]);
+                if (f0.is_gz) acc0.saw_gzip = true; else acc0.saw_plain = true;
+                std::unique_ptr<GzFastqReader> f1;
+                if (is_paired) {
+                    f1 = std::make_unique<GzFastqReader>(r2_paths[fi]);
+                    if (f1->is_gz) acc1.saw_gzip = true; else acc1.saw_plain = true;
+                }
+
+                std::string id0, s0, q0, id1, s1, q1;
+                while (reads_inspected < max_reads) {
+                    bool ok0 = f0.next_read_strict(id0, s0, q0);
+                    if (!is_paired) {
+                        if (!ok0) break;
+                        acc0.observe(s0);
+                        if (raw_s0.size() < pilot_cap) raw_s0.push_back(s0);
+                        if (clean_s0.size() < pilot_cap) {
+                            if (is_clean_seq(s0)) clean_s0.push_back(std::move(s0));
+                            else saw_skipped_n = true;
+                        }
+                        reads_inspected++;
+                    } else {
+                        bool ok1 = f1->next_read_strict(id1, s1, q1);
+                        if (!ok0 && !ok1) break;
+                        if (ok0 != ok1) {
+                            ok = false;
+                            header_ok = false;
+                            term_reason = "mate_count_mismatch";
+                            err_msg = "Paired FASTQ mate count mismatch within inspected prefix";
+                            break;
+                        }
+                        acc0.observe(s0);
+                        acc1.observe(s1);
+                        if (raw_s0.size() < pilot_cap) { raw_s0.push_back(s0); raw_s1.push_back(s1); }
+                        if (clean_s0.size() < pilot_cap) {
+                            if (is_clean_seq(s0) && is_clean_seq(s1)) {
+                                clean_s0.push_back(std::move(s0));
+                                clean_s1.push_back(std::move(s1));
+                            } else {
+                                saw_skipped_n = true;
+                            }
+                        }
+                        reads_inspected++;
+                    }
+                }
+
+                if (ok && reads_inspected >= max_reads) {
+                    bool eof0 = f0.check_eof_at_limit(!non_seek0);
+                    bool eof1 = is_paired ? f1->check_eof_at_limit(!non_seek1) : true;
+                    if (is_paired && (eof0 != eof1) && !non_seek0 && !non_seek1) {
+                        ok = false;
+                        header_ok = false;
+                        term_reason = "mate_count_mismatch";
+                        err_msg = "Paired FASTQ mate count mismatch at inspection limit";
+                    } else if (!(eof0 && eof1) || (fi + 1 < r1_paths.size())) {
+                        hit_limit = true;
+                    }
+                }
+            }
+            if (ok) {
+                if (reads_inspected == 0) {
+                    term_reason = "empty_input";
+                } else if (hit_limit) {
+                    term_reason = "early_stop_limit";
+                } else {
+                    term_reason = "eof_clean";
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        ok = false;
+        err_msg = e.what();
+        if (file_not_found) {
+            term_reason = "file_not_found";
+            header_ok = false;
+        } else {
+            term_reason = "truncated_or_corrupt";
+            if (err_msg.find("gzip") != std::string::npos || err_msg.find("zlib") != std::string::npos) {
+                gzip_corrupt = true;
+            } else if (err_msg.find("Malformed FASTQ") != std::string::npos ||
+                       err_msg.find("Truncated FASTQ") != std::string::npos) {
+                header_ok = false;
+            }
+        }
+    }
+
+    const bool any_gz = acc0.saw_gzip || acc1.saw_gzip;
+    std::string gz_eof_json = "null";
+    if (gzip_corrupt) {
+        gz_eof_json = "false";
+    } else if (any_gz && ok && (term_reason == "eof_clean" || term_reason == "empty_input")) {
+        gz_eof_json = "true";
+    } else if (any_gz && !ok && term_reason == "truncated_or_corrupt") {
+        gz_eof_json = "false";
+    }
+
+    const bool use_clean = clean_s0.size() >= std::min<size_t>(500, raw_s0.size());
+    const auto& out0 = use_clean ? clean_s0 : raw_s0;
+    const auto& out1 = use_clean ? clean_s1 : raw_s1;
+    const bool skipped_n_head = use_clean && saw_skipped_n;
+
+    std::string pilot_blob;
+    if (ok && reads_inspected > 0) {
+        size_t est = 0;
+        for (size_t i = 0; i < out0.size(); ++i) est += out0[i].size() + (is_paired ? out1[i].size() + 2 : 1);
+        pilot_blob.reserve(est + 16);
+        for (size_t i = 0; i < out0.size(); ++i) {
+            pilot_blob.append(out0[i]);
+            if (is_paired) {
+                pilot_blob.push_back('\t');
+                pilot_blob.append(out1[i]);
+            }
+            pilot_blob.push_back('\n');
+        }
+    }
+
+    std::ostringstream js;
+    js << "{\"ok\":" << (ok ? "true" : "false")
+       << ",\"is_paired\":" << (is_paired ? "true" : "false")
+       << ",\"reads_inspected\":" << reads_inspected
+       << ",\"max_reads_limit\":" << max_reads
+       << ",\"header_ok\":" << (header_ok ? "true" : "false")
+       << ",\"gzip_eof_clean\":" << gz_eof_json
+       << ",\"termination_reason\":\"" << json_escape(term_reason) << "\""
+       << ",\"skipped_n_head\":" << (skipped_n_head ? "true" : "false")
+       << ",\"error\":" << (err_msg.empty() ? "null" : ("\"" + json_escape(err_msg) + "\""))
+       << ",\"streams\":[" << format_stream_json(acc0);
+    if (is_paired) js << "," << format_stream_json(acc1);
+    js << "]}";
+
+    if (stats_json_out) *stats_json_out = dup_cstr(js.str());
+    if (pilot_blob_out) *pilot_blob_out = dup_cstr(pilot_blob);
+    return ok ? 0 : 1;
 }
 
 } // extern "C"
