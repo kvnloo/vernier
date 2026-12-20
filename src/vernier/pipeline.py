@@ -5,8 +5,9 @@ import stat
 from pathlib import Path
 from typing import Sequence
 
-from ._native_bridge import NativeIndex
-from .chemistry import ChemistrySpec, infer_chemistry
+import json
+from ._native_bridge import NativeIndex, is_sra_path, probe_fastqs_native
+from .chemistry import ChemistrySpec, infer_chemistry, infer_chemistry_from_streams
 from .seqspec_io import export_seqspec, load_seqspec
 
 
@@ -46,12 +47,29 @@ class Vernier:
     def stats(self) -> dict:
         return self.index.stats()
 
-    def detect_chemistry(self, fastq_paths: Sequence[str | Path], max_pilot_reads: int = 10000) -> ChemistrySpec:
+    def detect_chemistry(self, fastq_paths: str | Path | Sequence[str | Path], max_pilot_reads: int = 10000) -> ChemistrySpec:
+        if isinstance(fastq_paths, (str, Path)):
+            p_single = Path(fastq_paths)
+            if is_sra_path(p_single):
+                stats, streams = probe_fastqs_native([str(p_single)], None, max_reads=max(200000, 5 * max_pilot_reads), pilot_cap=max_pilot_reads)
+                if not stats.get("ok", False):
+                    raise RuntimeError(stats.get("error") or f"Failed reading .sra file: {p_single}")
+                def _grow_sra(gn: int):
+                    _, gs = probe_fastqs_native([str(p_single)], None, max_reads=max(200000, 5 * gn), pilot_cap=gn)
+                    return (gs[0], gs[1]) if len(gs) == 2 else (gs[0], [])
+                return infer_chemistry_from_streams(
+                    streams, native_index=self.index, max_pilot_reads=max_pilot_reads,
+                    grow_paired_cb=(_grow_sra if len(streams) == 2 else None),
+                    skipped_n_head=bool(stats.get("skipped_n_head", False)),
+                )
+            return infer_chemistry([p_single], native_index=self.index, max_pilot_reads=max_pilot_reads)
+        if len(fastq_paths) == 1 and not isinstance(fastq_paths[0], (list, tuple)) and is_sra_path(fastq_paths[0]):
+            return self.detect_chemistry(fastq_paths[0], max_pilot_reads=max_pilot_reads)
         return infer_chemistry(fastq_paths, native_index=self.index, max_pilot_reads=max_pilot_reads)
 
     def map_and_quantify(
         self,
-        fastq_paths: Sequence[str | Path] | tuple[Sequence[str | Path], Sequence[str | Path]],
+        fastq_paths: str | Path | Sequence[str | Path] | tuple[Sequence[str | Path], Sequence[str | Path]],
         chemistry: ChemistrySpec | None = None,
         protocol_strand: str = "auto",
         whitelist: set[str] | None = None,
@@ -60,6 +78,9 @@ class Vernier:
         seqspec: str | Path | None = None,
         export_seqspec_path: str | Path | None = None,
         compute_isoforms: bool = False,
+        spot_range: tuple[int, int] | None = None,
+        emit_shards: str | Path | None = None,
+        layout_from: str | Path | dict | None = None,
     ):
         """End-to-end zero-flag native C++20/OpenMP mapping and quantification returning an ambient-preserving AnnData."""
         strand_map = {"auto": 99, "forward": 1, "reverse": -1, "unstranded": 0}
@@ -67,7 +88,28 @@ class Vernier:
             raise ValueError(f"Unknown protocol_strand={protocol_strand!r}")
         p_strand = strand_map[protocol_strand]
 
-        if (isinstance(fastq_paths, (list, tuple)) and len(fastq_paths) == 2 and
+        is_sra = False
+        sra_path: Path | None = None
+        if isinstance(fastq_paths, (str, Path)) and is_sra_path(fastq_paths):
+            is_sra = True
+            sra_path = Path(fastq_paths)
+            r1_list = [sra_path]
+            r2_list = []
+            detect_pair = [sra_path]
+            is_paired = True
+        elif (
+            isinstance(fastq_paths, (list, tuple))
+            and len(fastq_paths) == 1
+            and not isinstance(fastq_paths[0], (list, tuple))
+            and is_sra_path(fastq_paths[0])
+        ):
+            is_sra = True
+            sra_path = Path(fastq_paths[0])
+            r1_list = [sra_path]
+            r2_list = []
+            detect_pair = [sra_path]
+            is_paired = True
+        elif (isinstance(fastq_paths, (list, tuple)) and len(fastq_paths) == 2 and
                 isinstance(fastq_paths[0], (list, tuple))):
             r1_list = [Path(p) for p in fastq_paths[0]]
             r2_list = [Path(p) for p in fastq_paths[1]]
@@ -83,25 +125,46 @@ class Vernier:
             detect_pair = [fq_list]
             is_paired = False
 
+        if spot_range is not None:
+            if not is_sra:
+                raise ValueError("spot_range=(START, END) is only supported on local .sra inputs")
+            if len(spot_range) != 2 or int(spot_range[0]) < 0 or int(spot_range[1]) <= int(spot_range[0]):
+                raise ValueError(f"Invalid spot_range={spot_range!r}; require 0 <= START < END")
+
         if chemistry is not None:
             chem = chemistry
+        elif layout_from is not None:
+            chem = ChemistrySpec.from_probe_json(layout_from)
         elif seqspec is not None:
             chem = load_seqspec(seqspec)
         else:
-            for dp in [p for item in detect_pair for p in (item if isinstance(item, list) else [item])]:
-                try:
-                    if str(dp) == "-" or (dp.exists() and not stat.S_ISREG(dp.stat().st_mode)):
-                        raise ValueError(
-                            f"Cannot auto-detect chemistry from non-seekable stream {dp!r}; "
-                            "pass chemistry=ChemistrySpec(...) or seqspec=... explicitly."
-                        )
-                except OSError:
-                    pass
-            chem = self.detect_chemistry(detect_pair)
+            if not is_sra:
+                for dp in [p for item in detect_pair for p in (item if isinstance(item, list) else [item])]:
+                    try:
+                        if str(dp) == "-" or (dp.exists() and not stat.S_ISREG(dp.stat().st_mode)):
+                            raise ValueError(
+                                f"Cannot auto-detect chemistry from non-seekable stream {dp!r}; "
+                                "pass chemistry=ChemistrySpec(...) or seqspec=... explicitly."
+                            )
+                    except OSError:
+                        pass
+            chem = self.detect_chemistry(sra_path if is_sra else detect_pair)
+
         if export_seqspec_path is not None:
-            exp_fqs = [r1_list[0], r2_list[0]] if is_paired else [fq_list[0]]
+            exp_fqs = [sra_path] if is_sra else ([r1_list[0], r2_list[0]] if is_paired else [fq_list[0]])
             export_seqspec(chem, exp_fqs, export_seqspec_path)
         genes_meta, txs_meta = self.index.load_gene_and_tx_metadata()
+
+        canonical_layout = json.dumps({
+            "mode": chem.mode,
+            "cb_stream": chem.cb_stream,
+            "cdna_stream": chem.cdna_stream,
+            "cb_spans": [[int(a), int(b)] for a, b in chem.cb_spans],
+            "umi_span": ([int(chem.umi_span[0]), int(chem.umi_span[1])] if chem.umi_span else None),
+            "anchor_seq": chem.anchor_seq,
+            "anchor_spec": chem.anchor_spec,
+            "protocol_strand": p_strand,
+        }, sort_keys=True, separators=(",", ":"))
 
         if is_paired:
             anchor_spec = ""
@@ -112,22 +175,51 @@ class Vernier:
                 anchor_spec = f"__SS3__:{tag_s}:{chem.umi_len}:{sp_s}:{int(chem.cdna_stream or 0)}"
             elif chem.mode == "anchor_relative_stagger":
                 anchor_spec = chem.anchor_spec
-            adata, map_stats = self.index.map_and_quantify_paired_native(
-                r1_list, r2_list,
-                cb_stream=int(chem.cb_stream or 0),
-                cb_spans=chem.cb_spans,
-                umi_span=chem.umi_span,
-                genes_meta=genes_meta,
-                txs_meta=txs_meta,
-                anchor_spec=anchor_spec,
-                whitelist=whitelist,
-                protocol_strand=p_strand,
-                max_reads=max_reads,
-                n_threads=self.n_threads,
-                out_sam=out_sam,
-                compute_isoforms=compute_isoforms,
-            )
+
+            if is_sra or emit_shards is not None or spot_range is not None:
+                src_id = (sra_path.name if is_sra and sra_path else r1_list[0].name)
+                adata, map_stats = self.index.map_paired_or_sra_native(
+                    r1_list,
+                    None if is_sra else r2_list,
+                    cb_stream=int(chem.cb_stream or 0),
+                    cb_spans=chem.cb_spans,
+                    umi_span=chem.umi_span,
+                    genes_meta=genes_meta,
+                    txs_meta=txs_meta,
+                    anchor_spec=anchor_spec,
+                    whitelist=whitelist,
+                    protocol_strand=p_strand,
+                    max_reads=max_reads,
+                    n_threads=self.n_threads,
+                    out_sam=out_sam,
+                    compute_isoforms=compute_isoforms,
+                    spot_range=spot_range,
+                    emit_shard_path=emit_shards,
+                    layout_json=canonical_layout,
+                    source_id=src_id,
+                )
+                if emit_shards is not None:
+                    map_stats["vernier_chemistry"] = chem.to_dict()
+                    return map_stats
+            else:
+                adata, map_stats = self.index.map_and_quantify_paired_native(
+                    r1_list, r2_list,
+                    cb_stream=int(chem.cb_stream or 0),
+                    cb_spans=chem.cb_spans,
+                    umi_span=chem.umi_span,
+                    genes_meta=genes_meta,
+                    txs_meta=txs_meta,
+                    anchor_spec=anchor_spec,
+                    whitelist=whitelist,
+                    protocol_strand=p_strand,
+                    max_reads=max_reads,
+                    n_threads=self.n_threads,
+                    out_sam=out_sam,
+                    compute_isoforms=compute_isoforms,
+                )
         else:
+            if emit_shards is not None:
+                raise ValueError("--emit-shards is currently supported on paired FASTQ and .sra inputs")
             lr_anchor = chem.anchor_seq
             if chem.mode == "smartseq3_umi":
                 tag_s, _, sp_s = chem.anchor_seq.partition("|")
@@ -149,4 +241,84 @@ class Vernier:
         adata.uns["vernier_chemistry"] = chem.to_dict()
         adata.uns["vernier_mapping_stats"] = map_stats
         return adata
+
+    def merge_shards(
+        self,
+        shard_paths: Sequence[str | Path],
+        *,
+        whitelist: set[str] | None = None,
+        compute_isoforms: bool = False,
+    ):
+        """Merge raw unfiltered .vsh shards and run UMI dedup, EM quantification, and cell calling once globally."""
+        genes_meta, txs_meta = self.index.load_gene_and_tx_metadata()
+        adata, stats = self.index.merge_shards_native(
+            shard_paths,
+            genes_meta=genes_meta,
+            txs_meta=txs_meta,
+            whitelist=whitelist,
+            n_threads=self.n_threads,
+            compute_isoforms=compute_isoforms,
+        )
+        layout = stats.pop("layout_json", {})
+        if isinstance(layout, dict) and layout:
+            adata.uns["vernier_chemistry"] = layout
+        adata.uns["vernier_mapping_stats"] = stats
+        return adata
+
+
+def map(
+    fastqs: str | Path | Sequence[str | Path] | tuple[Sequence[str | Path], Sequence[str | Path]],
+    *,
+    index: str | Path | Vernier,
+    threads: int = 0,
+    chemistry: ChemistrySpec | None = None,
+    protocol_strand: str = "auto",
+    whitelist: set[str] | None = None,
+    max_reads: int = 0,
+    out_sam: str | Path = "",
+    seqspec: str | Path | None = None,
+    export_seqspec_path: str | Path | None = None,
+    compute_isoforms: bool = False,
+    spot_range: tuple[int, int] | None = None,
+    emit_shards: str | Path | None = None,
+    layout_from: str | Path | dict | None = None,
+):
+    """Top-level convenience wrapper: map FASTQ(s) or local .sra directly with a loaded or path index."""
+    v = index if isinstance(index, Vernier) else Vernier.load_index(index, n_threads=threads)
+    return v.map_and_quantify(
+        fastqs,
+        chemistry=chemistry,
+        protocol_strand=protocol_strand,
+        whitelist=whitelist,
+        max_reads=max_reads,
+        out_sam=out_sam,
+        seqspec=seqspec,
+        export_seqspec_path=export_seqspec_path,
+        compute_isoforms=compute_isoforms,
+        spot_range=spot_range,
+        emit_shards=emit_shards,
+        layout_from=layout_from,
+    )
+
+
+def merge(
+    shard_paths: Sequence[str | Path],
+    *,
+    index: str | Path | Vernier,
+    output: str | Path | None = None,
+    threads: int = 0,
+    whitelist: set[str] | None = None,
+    compute_isoforms: bool = False,
+):
+    """Merge raw unfiltered .vsh shards into a globally quantified AnnData (optionally saving to `output`)."""
+    v = index if isinstance(index, Vernier) else Vernier.load_index(index, n_threads=threads)
+    adata = v.merge_shards(shard_paths, whitelist=whitelist, compute_isoforms=compute_isoforms)
+    if output is not None:
+        iso_mat = adata.uns.pop("vernier_isoform_matrix", None)
+        tx_ids = adata.uns.pop("vernier_tx_ids", None)
+        adata.write_h5ad(output)
+        if iso_mat is not None:
+            adata.uns["vernier_isoform_matrix"] = iso_mat
+            adata.uns["vernier_tx_ids"] = tx_ids
+    return adata
 

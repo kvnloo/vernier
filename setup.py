@@ -68,8 +68,10 @@ def _make_extensions() -> list[Extension]:
             depends=[
                 "src/vernier/_native/vernier_core.hpp",
                 "src/vernier/_native/vernier_quant.hpp",
+                "src/vernier/_native/vernier_sra.hpp",
+                "src/vernier/_native/vernier_shard.hpp",
             ],
-            libraries=["z"],
+            libraries=["z", "dl"] if sys.platform.startswith("linux") else ["z"],
             language="c++",
             extra_compile_args=compile_args,
             extra_link_args=link_args,

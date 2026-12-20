@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import importlib
 
-__version__ = "0.4.5"
+__version__ = "0.5.0"
 
 _LAZY_EXPORTS = {
     "ChemistrySpec": (".chemistry", "ChemistrySpec"),
@@ -11,6 +11,8 @@ _LAZY_EXPORTS = {
     "export_seqspec": (".seqspec_io", "export_seqspec"),
     "load_seqspec": (".seqspec_io", "load_seqspec"),
     "Vernier": (".pipeline", "Vernier"),
+    "map": (".pipeline", "map"),
+    "merge": (".pipeline", "merge"),
     "probe": ("._probe", "probe"),
     "NativeIndex": ("._native_bridge", "NativeIndex"),
     "quantify_molecules": (".quantify", "quantify_molecules"),
@@ -21,6 +23,8 @@ _LAZY_EXPORTS = {
 __all__ = [
     "__version__",
     "Vernier",
+    "map",
+    "merge",
     "probe",
     "NativeIndex",
     "ChemistrySpec",

@@ -50,6 +50,35 @@ class ChemistrySpec:
             "map_rates": [round(x, 4) for x in self.map_rates],
         }
 
+    @classmethod
+    def from_probe_json(cls, source: str | Path | dict) -> "ChemistrySpec":
+        """Build a locked ChemistrySpec directly from `vernier probe --json` output (for --layout-from)."""
+        import json as _json
+        if isinstance(source, (str, Path)):
+            data = _json.loads(Path(source).read_text(encoding="utf-8"))
+        else:
+            data = dict(source)
+        lay = data.get("inferred_layout") if isinstance(data.get("inferred_layout"), dict) else data
+        if not isinstance(lay, dict) or not lay.get("mode") or lay.get("mode") == "unresolved":
+            raise ValueError(f"Probe JSON does not contain a resolved chemistry layout (status={data.get('status')!r})")
+        cb_spans = [(int(a), int(b)) for a, b in (lay.get("cb_spans") or [])]
+        u_raw = lay.get("umi_span")
+        umi_span = (int(u_raw[0]), int(u_raw[1])) if u_raw is not None else None
+        return cls(
+            mode=str(lay["mode"]),
+            cb_stream=(int(lay["cb_stream"]) if lay.get("cb_stream") is not None else None),
+            cdna_stream=(lay.get("cdna_stream") if isinstance(lay.get("cdna_stream"), str) else (int(lay["cdna_stream"]) if lay.get("cdna_stream") is not None else 0)),
+            cb_spans=cb_spans,
+            umi_span=umi_span,
+            cb_len=int(lay.get("cb_len", sum(b - a for a, b in cb_spans))),
+            umi_len=int(lay.get("umi_len", (umi_span[1] - umi_span[0]) if umi_span else 0)),
+            anchor_seq=str(lay.get("anchor_seq", "")),
+            anchor_spec=str(lay.get("anchor_spec", "")),
+            anchor_relative=bool(lay.get("anchor_relative", False)),
+            concatemer=int(lay.get("concatemer", 1)),
+            pilot_reads=int(data.get("reads_inspected", 0) or 0),
+        )
+
 
 def _open_fq(path: str | Path):
     return gzip.open(path, "rt") if str(path).endswith(".gz") else open(path, "r")
@@ -366,71 +395,7 @@ def _cross_locus_agreement(
         ag = np.where(vc > 0.0, same_c / np.maximum(1.0, vc), p2)
         return ag, vc
 
-    cand_starts = set()
-    for i in range(0, L - anchor_win + 1, 2):
-        if np.all(H[i : i + anchor_win] >= 1.2):
-            cand_starts.add(i)
-    i = 0
-    while i < L:
-        if H[i] >= 1.2:
-            j = i
-            while j < L and H[j] >= 1.2:
-                j += 1
-            if j - i >= anchor_win:
-                cand_starts.add(i)
-                cand_starts.add(j - anchor_win)
-            i = j
-        else:
-            i += 1
-
-    best_profiles = []
-    for start in sorted(cand_starts):
-        buckets: dict[str, list[tuple[int, str]]] = defaultdict(list)
-        for idx, (s, c) in enumerate(zip(cb_seqs, cdna_seqs)):
-            if len(s) >= L:
-                wkey = s[start : start + anchor_win]
-                if "N" not in wkey:
-                    buckets[wkey].append((idx, c))
-        pairs = []
-        for items in buckets.values():
-            if len(items) < 2:
-                continue
-            pool = [it for it in items if "N" not in cb_seqs[it[0]][:L]]
-            if len(pool) < 2:
-                pool = items
-            chosen = [pool[0]]
-            for idx, c in pool[1:]:
-                if all(_is_diff_locus(c, c0) for _, c0 in chosen):
-                    chosen.append((idx, c))
-                    if len(chosen) >= 6:
-                        break
-            for a in range(len(chosen)):
-                for b in range(a + 1, len(chosen)):
-                    pairs.append((chosen[a][0], chosen[b][0]))
-                    if len(pairs) >= 4000:
-                        break
-                if len(pairs) >= 4000:
-                    break
-            if len(pairs) >= 4000:
-                break
-        if len(pairs) < 25:
-            continue
-        agree, vc = _pair_agree_and_counts(pairs)
-        outside = [p for p in var_pos if not (start <= p < start + anchor_win)]
-        kappa2 = float(sum(
-            (max(0.0, agree[p] - p2[p]) / max(0.05, 1.0 - p2[p])) ** 2
-            for p in outside
-            if vc[p] > 0.0
-        ))
-        best_profiles.append((kappa2, len(pairs), start, agree))
-
-    if not best_profiles:
-        res0 = np.full(L, 0.25)
-        return (res0, 0) if return_stats else res0
-    best_profiles.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    _, best_npairs, best_start, best_agree = best_profiles[0]
-
-    def _agree_given(cond_pos: list[int]) -> np.ndarray | None:
+    def _agree_given(cond_pos: list[int]) -> tuple[np.ndarray, np.ndarray, int] | None:
         bk: dict[str, list[tuple[int, str]]] = defaultdict(list)
         for idx, (s, c) in enumerate(zip(cb_seqs, cdna_seqs)):
             if len(s) >= L:
@@ -461,37 +426,113 @@ def _cross_locus_agreement(
                 break
         if len(prs) < 20:
             return None
-        ag2, _ = _pair_agree_and_counts(prs)
-        return ag2
+        ag2, vc2 = _pair_agree_and_counts(prs)
+        return ag2, vc2, len(prs)
 
+    cand_starts = set()
+    for i in range(0, L - anchor_win + 1, 2):
+        if np.all(H[i : i + anchor_win] >= 1.2):
+            cand_starts.add(i)
+    i = 0
+    while i < L:
+        if H[i] >= 1.2:
+            j = i
+            while j < L and H[j] >= 1.2:
+                j += 1
+            if j - i >= anchor_win:
+                cand_starts.add(i)
+                cand_starts.add(j - anchor_win)
+            i = j
+        else:
+            i += 1
+
+    best_profiles = []
+    for start in sorted(cand_starts):
+        res_s = _agree_given(list(range(start, start + anchor_win)))
+        if res_s is None or res_s[2] < 25:
+            continue
+        agree, vc, np_s = res_s
+        outside = [p for p in var_pos if not (start <= p < start + anchor_win)]
+        kappa2 = float(sum(
+            (max(0.0, agree[p] - p2[p]) / max(0.05, 1.0 - p2[p])) ** 2
+            for p in outside
+            if vc[p] > 0.0
+        ))
+        best_profiles.append((kappa2, np_s, start, agree, vc))
+
+    if not best_profiles:
+        res0 = np.full(L, 0.25)
+        return (res0, 0) if return_stats else res0
+    best_profiles.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    _, best_npairs, best_start, best_agree, best_vc = best_profiles[0]
+
+    # Collect variable positions outside seed W1 with significant excess agreement over marginal p2 (binomial z > 4.0).
+    # First cross-fit via W2 (strictly outside W1, eliminating any self-conditioned UMI leakage inside W1), then
+    # cross-fit the resulting verified positions via disjoint interleaved even/odd halves (breaking contiguous
+    # sub-block collisions such as 9-bp correlated 10x v3 suffixes without any window-size tuning).
     w1_pos = list(range(best_start, best_start + anchor_win))
-    other_cb = [p for p in var_pos if not (best_start <= p < best_start + anchor_win) and best_agree[p] > 0.50]
-    if len(other_cb) >= anchor_win:
-        w2_pos = other_cb[:anchor_win]
-        ag2 = _agree_given(w2_pos)
-        if ag2 is not None:
-            for p in w1_pos:
-                best_agree[p] = ag2[p]
-            # Unconditional symmetric cross-fit: re-estimate outside W2 from clean W2 and unbias W2 from W3.
+    w1_set = set(w1_pos)
+    out_sig = []
+    for p in var_pos:
+        if p not in w1_set and best_vc[p] >= 20.0:
+            se = float(np.sqrt(max(1e-6, p2[p] * (1.0 - p2[p])) / best_vc[p]))
+            if (best_agree[p] - p2[p]) / se > 4.0:
+                out_sig.append(p)
+
+    if len(out_sig) >= anchor_win:
+        w2_pos = sorted(sorted(out_sig, key=lambda p: (best_agree[p], -p), reverse=True)[:anchor_win])
+        res2 = _agree_given(w2_pos)
+        if res2 is not None:
+            ag2, vc2, np2 = res2
             w2_set = set(w2_pos)
-            w3_pos = [p for p in var_pos if p not in w2_set and ag2[p] > 0.50]
-            if len(w3_pos) >= anchor_win:
-                ag3 = _agree_given(w3_pos[:anchor_win])
-                if ag3 is not None:
-                    best_agree = ag2.copy()
-                    for p in w2_pos:
-                        best_agree[p] = ag3[p]
-    elif len(other_cb) >= 4:
+            sig2 = []
+            for p in var_pos:
+                if p in w2_set:
+                    sig2.append(p)
+                elif vc2[p] >= 20.0:
+                    se2 = float(np.sqrt(max(1e-6, p2[p] * (1.0 - p2[p])) / vc2[p]))
+                    if (ag2[p] - p2[p]) / se2 > 4.0:
+                        sig2.append(p)
+            top_sig = (
+                sorted(sorted(sig2, key=lambda p: (ag2[p], -p), reverse=True)[: 2 * anchor_win])
+                if len(sig2) >= 2 * anchor_win
+                else sorted(w1_pos + w2_pos)
+            )
+            s_even = top_sig[0::2]
+            s_odd = top_sig[1::2]
+            res_e = _agree_given(s_even)
+            res_o = _agree_given(s_odd)
+            if res_e is not None and res_o is not None:
+                ag_e, _, npe = res_e
+                ag_o, _, npo = res_o
+                out_ag = 0.5 * (ag_e + ag_o)
+                for p in s_even:
+                    out_ag[p] = ag_o[p]
+                for p in s_odd:
+                    out_ag[p] = ag_e[p]
+                return (out_ag, int(max(npe, npo))) if return_stats else out_ag
+            prev_w1 = best_agree
+            best_agree = ag2.copy()
+            for p in w2_pos:
+                best_agree[p] = prev_w1[p]
+            best_npairs = np2
+        else:
+            for p in w1_pos:
+                best_agree[p] = p2[p]
+    elif len(out_sig) >= 4:
         mid = len(w1_pos) // 2
         left_h, right_h = w1_pos[:mid], w1_pos[mid:]
-        ag_l = _agree_given(other_cb + right_h)
-        ag_r = _agree_given(other_cb + left_h)
-        if ag_l is not None:
-            for p in left_h:
-                best_agree[p] = ag_l[p]
-        if ag_r is not None:
-            for p in right_h:
-                best_agree[p] = ag_r[p]
+        res_l = _agree_given(out_sig + right_h)
+        res_r = _agree_given(out_sig + left_h)
+        for p in left_h:
+            best_agree[p] = res_l[0][p] if res_l is not None else p2[p]
+        for p in right_h:
+            best_agree[p] = res_r[0][p] if res_r is not None else p2[p]
+    else:
+        # No out-of-sample cross-fit was possible (<4 significant positions outside W1):
+        # never leak self-conditioned 1.000 agreement inside W1.
+        for p in w1_pos:
+            best_agree[p] = p2[p]
     return (best_agree, int(best_npairs)) if return_stats else best_agree
 
 def _detect_5p_umi_tag(seqs: Sequence[str]) -> tuple[str, int, str] | None:

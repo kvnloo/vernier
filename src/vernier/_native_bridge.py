@@ -27,9 +27,15 @@ def _find_or_compile_lib() -> Path:
     src_cpp = pkg_dir / "_native" / "vernier_capi.cpp"
     src_core = pkg_dir / "_native" / "vernier_core.hpp"
     src_quant = pkg_dir / "_native" / "vernier_quant.hpp"
+    src_sra = pkg_dir / "_native" / "vernier_sra.hpp"
+    src_shard = pkg_dir / "_native" / "vernier_shard.hpp"
     if not src_cpp.exists():
         raise RuntimeError(f"VERNIER native library missing at {bundled} and source missing at {src_cpp}")
-    h = hashlib.sha256(src_cpp.read_bytes() + src_core.read_bytes() + src_quant.read_bytes()).hexdigest()[:16]
+    h = hashlib.sha256(
+        src_cpp.read_bytes() + src_core.read_bytes() + src_quant.read_bytes()
+        + (src_sra.read_bytes() if src_sra.exists() else b"")
+        + (src_shard.read_bytes() if src_shard.exists() else b"")
+    ).hexdigest()[:16]
     cache_base = Path(os.environ.get("VERNIER_CACHE_DIR", Path.home() / ".cache" / "vernier"))
     try:
         cache_base.mkdir(parents=True, exist_ok=True)
@@ -62,7 +68,7 @@ def _find_or_compile_lib() -> Path:
             if (pref / "lib").exists():
                 extra_lib.extend([f"-L{pref / 'lib'}", f"-Wl,-rpath,{pref / 'lib'}"])
             break
-    cmd = [cxx, *flags, *extra_inc, str(src_cpp), *extra_lib, "-lz", "-o", str(tmp_out)]
+    cmd = [cxx, *flags, *extra_inc, str(src_cpp), *extra_lib, "-lz", *(["-ldl"] if platform.system() == "Linux" else []), "-o", str(tmp_out)]
     subprocess.run(cmd, check=True)
     os.replace(tmp_out, target)
     return target
@@ -155,6 +161,24 @@ def get_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.vernier_probe_fastqs.restype = ctypes.c_int
+    lib.vernier_index_signature.argtypes = [ctypes.c_void_p]
+    lib.vernier_index_signature.restype = ctypes.c_char_p
+    lib.vernier_map_and_quantify_paired_ex.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_int, ctypes.c_uint64, ctypes.c_int,
+        ctypes.c_char_p, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+    ]
+    lib.vernier_map_and_quantify_paired_ex.restype = ctypes.c_char_p
+    lib.vernier_merge_shards.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_int, ctypes.c_int,
+    ]
+    lib.vernier_merge_shards.restype = ctypes.c_char_p
     _LIB = lib
     return lib
 
@@ -439,6 +463,103 @@ class NativeIndex:
                 td_ctx.cleanup()
 
 
+    def index_signature(self) -> str:
+        raw = self._lib.vernier_index_signature(self._h).decode()
+        if raw.startswith('{"error":'):
+            raise RuntimeError(json.loads(raw)["error"])
+        return raw
+
+    def map_paired_or_sra_native(
+        self,
+        r1_paths: Sequence[str | Path],
+        r2_paths: Sequence[str | Path] | None,
+        cb_stream: int,
+        cb_spans: Sequence[tuple[int, int]],
+        umi_span: tuple[int, int] | None,
+        genes_meta: list[tuple[str, str, str, int]],
+        txs_meta: list[tuple[str, int]],
+        anchor_spec: str = "",
+        whitelist: set[str] | None = None,
+        protocol_strand: int = 99,
+        max_reads: int = 0,
+        n_threads: int = 0,
+        out_sam: str | Path = "",
+        compute_isoforms: bool = False,
+        spot_range: tuple[int, int] | None = None,
+        emit_shard_path: str | Path | None = None,
+        layout_json: str = "{}",
+        source_id: str = "",
+    ):
+        r1_s = ";".join(str(p) for p in r1_paths).encode()
+        r2_s = (";".join(str(p) for p in r2_paths)).encode() if r2_paths else b""
+        cb_s = ",".join(f"{a}:{b}" for a, b in cb_spans).encode()
+        umi_s = f"{umi_span[0]}:{umi_span[1]}".encode() if umi_span is not None else b""
+        wl_tmp = None
+        wl_b = b""
+        if whitelist:
+            tf = tempfile.NamedTemporaryFile("w", suffix=".wl.txt", delete=False)
+            tf.write("\n".join(sorted(whitelist)) + "\n")
+            tf.close()
+            wl_tmp = Path(tf.name)
+            wl_b = str(wl_tmp).encode()
+        s_start = int(spot_range[0]) if spot_range is not None else 0
+        s_end = int(spot_range[1]) if spot_range is not None else 0
+        emit_b = str(emit_shard_path).encode() if emit_shard_path else b""
+        try:
+            raw = self._lib.vernier_map_and_quantify_paired_ex(
+                self._h, r1_s, r2_s, int(cb_stream), cb_s, umi_s, anchor_spec.encode(),
+                wl_b, int(protocol_strand), int(max_reads), int(n_threads),
+                str(out_sam).encode(), 1 if compute_isoforms else 0,
+                s_start, s_end, emit_b, layout_json.encode(), source_id.encode(),
+            ).decode()
+        finally:
+            if wl_tmp is not None:
+                wl_tmp.unlink(missing_ok=True)
+        res = json.loads(raw)
+        if "error" in res:
+            raise RuntimeError(res["error"])
+        if emit_shard_path:
+            return None, res
+        adata = self._extract_native_anndata(genes_meta, txs_meta, res.get("umi_m_eff", 0.0), compute_isoforms=compute_isoforms)
+        return adata, res
+
+    def merge_shards_native(
+        self,
+        shard_paths: Sequence[str | Path],
+        genes_meta: list[tuple[str, str, str, int]],
+        txs_meta: list[tuple[str, int]],
+        whitelist: set[str] | None = None,
+        n_threads: int = 0,
+        compute_isoforms: bool = False,
+    ):
+        sh_s = ";".join(str(p) for p in shard_paths).encode()
+        wl_tmp = None
+        wl_b = b""
+        if whitelist:
+            tf = tempfile.NamedTemporaryFile("w", suffix=".wl.txt", delete=False)
+            tf.write("\n".join(sorted(whitelist)) + "\n")
+            tf.close()
+            wl_tmp = Path(tf.name)
+            wl_b = str(wl_tmp).encode()
+        try:
+            raw = self._lib.vernier_merge_shards(
+                self._h, sh_s, wl_b, int(n_threads), 1 if compute_isoforms else 0,
+            ).decode()
+        finally:
+            if wl_tmp is not None:
+                wl_tmp.unlink(missing_ok=True)
+        res = json.loads(raw)
+        if "error" in res:
+            raise RuntimeError(res["error"])
+        if isinstance(res.get("layout_json"), str):
+            try:
+                res["layout_json"] = json.loads(res["layout_json"])
+            except Exception:
+                res["layout_json"] = {}
+        adata = self._extract_native_anndata(genes_meta, txs_meta, res.get("umi_m_eff", 0.0), compute_isoforms=compute_isoforms)
+        return adata, res
+
+
 def probe_fastqs_native(
     r1_paths: list[str],
     r2_paths: list[str] | None = None,
@@ -479,3 +600,27 @@ def probe_fastqs_native(
                 s1.append(b)
         return stats, [s0, s1]
     return stats, [pilot_txt.splitlines()]
+
+
+def is_sra_path(path: str | Path) -> bool:
+    """Detect local .sra files strictly on regular files (never blocking on FIFOs/pipes/dirs)."""
+    s = str(path)
+    if not s or s == "-":
+        return False
+    try:
+        import stat as _stat
+        st = os.stat(s)
+        exists = True
+        if not _stat.S_ISREG(st.st_mode):
+            return False
+    except OSError:
+        exists = False
+    if s.lower().endswith(".sra"):
+        return True
+    if not exists:
+        return False
+    try:
+        with open(s, "rb") as f:
+            return f.read(8) == b"NCBI.sra"
+    except OSError:
+        return False

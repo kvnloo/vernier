@@ -47,19 +47,29 @@ def main(argv=None) -> int:
     p_prb.add_argument("--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
     p_prb.add_argument("fastqs", nargs="*", help="Input FASTQ file(s), gzipped/plain, or `-` for stdin")
 
-    p_map = sub.add_parser("map", help="Zero-flag splice-aware alignment and coupled per-cell quantification to AnnData (.h5ad)")
+    p_map = sub.add_parser("map", help="Zero-flag splice-aware alignment and coupled per-cell quantification to AnnData (.h5ad) or raw shards (.vsh)")
     p_map.add_argument("--index", required=True)
-    p_map.add_argument("-o", "--output", required=True, help="Output .h5ad path")
+    p_map.add_argument("-o", "--output", default=None, help="Output .h5ad path (required unless --emit-shards is set)")
     p_map.add_argument("-t", "--threads", type=int, default=0)
     p_map.add_argument("--strand", default="auto", choices=["auto", "forward", "reverse", "unstranded"])
     p_map.add_argument("--max-reads", type=int, default=0)
+    p_map.add_argument("--spot-range", default=None, help="0-based half-open START:END spot range on local .sra inputs (e.g. 0:10000000)")
+    p_map.add_argument("--layout-from", default=None, help="Lock chemistry layout from a `vernier probe --json` file (ensures identical layout across shards)")
+    p_map.add_argument("--emit-shards", default=None, help="Write raw unfiltered barcode-UMI-gene shard (.vsh) without running cell calling (combine later with `vernier merge`)")
     p_map.add_argument("--sam", default="")
     p_map.add_argument("--seqspec", default=None, help="Declarative seqspec YAML file overriding blind chemistry detection")
     p_map.add_argument("--export-seqspec", default=None, help="Write active/inferred chemistry to a seqspec YAML file")
-    p_map.add_argument("--isoforms", default=None, help="Optional output .h5ad path for transcript-level isoform quantification")
+    p_map.add_argument("--isoforms", default=None, help="Optional output .h5ad path for transcript-level isoform quantification (or pass `--isoforms 1` with --emit-shards)")
     p_map.add_argument("--r1", nargs="+", default=None, help="Multi-lane Read 1 FASTQ files (paired with --r2)")
     p_map.add_argument("--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
-    p_map.add_argument("fastqs", nargs="*", help="Input FASTQ file(s): `R1 R2`, comma-separated multi-lane `L1_R1,L2_R1 L1_R2,L2_R2`, or long-read file(s)")
+    p_map.add_argument("fastqs", nargs="*", help="Input FASTQ file(s) or local .sra archive")
+
+    p_mrg = sub.add_parser("merge", help="Merge raw unfiltered .vsh shards and run global UMI dedup, EM quantification, and cell calling once")
+    p_mrg.add_argument("--index", required=True, help="VERNIER .vidx index used to generate the shards")
+    p_mrg.add_argument("-o", "--output", required=True, help="Output .h5ad path")
+    p_mrg.add_argument("-t", "--threads", type=int, default=0)
+    p_mrg.add_argument("--isoforms", default=None, help="Optional output .h5ad path for transcript-level isoform quantification")
+    p_mrg.add_argument("shards", nargs="+", help="Input .vsh shard file paths (order-invariant)")
 
     args = p.parse_args(argv)
     if args.cmd == "index":
@@ -99,12 +109,28 @@ def main(argv=None) -> int:
         print(json.dumps(spec.to_dict(), indent=2))
     elif args.cmd == "map":
         from .pipeline import Vernier
+        if not args.emit_shards and not args.output:
+            raise SystemExit("error: -o/--output is required unless --emit-shards is set")
+        spot_rng = None
+        if args.spot_range is not None:
+            parts = str(args.spot_range).split(":")
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                raise SystemExit("error: --spot-range must be 0-based half-open START:END integers (e.g. 0:10000000)")
+            s0, s1 = int(parts[0]), int(parts[1])
+            if s1 <= s0:
+                raise SystemExit("error: --spot-range END must be strictly greater than START")
+            spot_rng = (s0, s1)
         fq_arg = _parse_cli_fastqs(args.fastqs, args.r1, args.r2)
         v = Vernier.load_index(args.index, n_threads=args.threads)
-        adata = v.map_and_quantify(
+        res = v.map_and_quantify(
             fq_arg, protocol_strand=args.strand, max_reads=args.max_reads, out_sam=args.sam,
             seqspec=args.seqspec, export_seqspec_path=args.export_seqspec, compute_isoforms=bool(args.isoforms),
+            spot_range=spot_rng, emit_shards=args.emit_shards, layout_from=args.layout_from,
         )
+        if args.emit_shards:
+            print(json.dumps(res, indent=2))
+            return 0
+        adata = res
         iso_mat = adata.uns.pop("vernier_isoform_matrix", None)
         tx_ids = adata.uns.pop("vernier_tx_ids", None)
         adata.write_h5ad(args.output)
@@ -113,6 +139,19 @@ def main(argv=None) -> int:
             ad_iso = ad.AnnData(X=iso_mat, obs=adata.obs.copy(), var=pd.DataFrame(index=tx_ids))
             ad_iso.write_h5ad(args.isoforms)
         print(json.dumps({"shape": list(adata.shape), "chemistry": adata.uns["vernier_chemistry"],
+                          "mapping": adata.uns["vernier_mapping_stats"]}, indent=2))
+    elif args.cmd == "merge":
+        from .pipeline import Vernier
+        v = Vernier.load_index(args.index, n_threads=args.threads)
+        adata = v.merge_shards(args.shards, compute_isoforms=bool(args.isoforms))
+        iso_mat = adata.uns.pop("vernier_isoform_matrix", None)
+        tx_ids = adata.uns.pop("vernier_tx_ids", None)
+        adata.write_h5ad(args.output)
+        if args.isoforms and iso_mat is not None:
+            import anndata as ad, pandas as pd
+            ad_iso = ad.AnnData(X=iso_mat, obs=adata.obs.copy(), var=pd.DataFrame(index=tx_ids))
+            ad_iso.write_h5ad(args.isoforms)
+        print(json.dumps({"shape": list(adata.shape), "chemistry": adata.uns.get("vernier_chemistry", {}),
                           "mapping": adata.uns["vernier_mapping_stats"]}, indent=2))
     return 0
 

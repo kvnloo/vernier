@@ -1,5 +1,7 @@
 #include "vernier_core.hpp"
 #include "vernier_quant.hpp"
+#include "vernier_sra.hpp"
+#include "vernier_shard.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -757,6 +759,67 @@ struct VernierHandle {
     std::string last_genes_blob;
     std::string last_txs_blob;
 };
+
+static std::string compute_index_sha256(const VernierIndex& idx) {
+    Sha256 h;
+    h.update_pod(idx.genome.total_len);
+    uint64_t nc = static_cast<uint64_t>(idx.genome.chroms.size());
+    h.update_pod(nc);
+    for (const auto& c : idx.genome.chroms) {
+        h.update_str(c.name);
+        h.update_pod(c.length);
+    }
+    uint64_t ng = static_cast<uint64_t>(idx.gtf.genes.size());
+    h.update_pod(ng);
+    for (const auto& g : idx.gtf.genes) {
+        h.update_str(g.gene_id);
+        h.update_str(g.gene_name);
+        h.update_pod(g.chrom_idx);
+        h.update_pod(g.start);
+        h.update_pod(g.end);
+        h.update_pod(g.strand);
+    }
+    uint64_t nt = static_cast<uint64_t>(idx.gtf.transcripts.size());
+    h.update_pod(nt);
+    for (const auto& t : idx.gtf.transcripts) {
+        h.update_str(t.tx_id);
+        h.update_pod(t.gene_idx);
+    }
+    uint64_t nb = static_cast<uint64_t>(idx.bucket_start.size());
+    h.update_pod(nb);
+    if (idx.bucket_start.size() > 0) {
+        const size_t n = idx.bucket_start.size();
+        const size_t step_b = std::max<size_t>(1, n / 4096);
+        for (size_t i = 0; i < n; i += step_b) h.update_pod(idx.bucket_start[i]);
+        h.update_pod(idx.bucket_start[n - 1]);
+    }
+    uint64_t nfp = static_cast<uint64_t>(idx.fp_arr.size());
+    h.update_pod(nfp);
+    if (idx.fp_arr.size() > 0) {
+        const size_t n = idx.fp_arr.size();
+        const size_t step_f = std::max<size_t>(1, n / 4096);
+        for (size_t i = 0; i < n; i += step_f) h.update_pod(idx.fp_arr[i]);
+        h.update_pod(idx.fp_arr[n - 1]);
+    }
+    uint64_t np32 = static_cast<uint64_t>(idx.postings32.size());
+    h.update_pod(np32);
+    if (idx.postings32.size() > 0) {
+        const size_t n = idx.postings32.size();
+        const size_t step_p = std::max<size_t>(1, n / 4096);
+        for (size_t i = 0; i < n; i += step_p) h.update_pod(idx.postings32[i]);
+        h.update_pod(idx.postings32[n - 1]);
+    }
+    uint64_t np64 = static_cast<uint64_t>(idx.postings64.size());
+    h.update_pod(np64);
+    if (idx.postings64.size() > 0) {
+        const size_t n = idx.postings64.size();
+        const size_t step_p = std::max<size_t>(1, n / 4096);
+        for (size_t i = 0; i < n; i += step_p) h.update_pod(idx.postings64[i]);
+        h.update_pod(idx.postings64[n - 1]);
+    }
+    return h.hex_digest();
+}
+
 
 static const char* set_err(VernierHandle* vh, const std::string& msg) {
     vh->last_json = std::string("{\"error\":\"") + json_escape(msg) + "\"}";
@@ -1970,7 +2033,12 @@ int vernier_probe_fastqs(
 
     const std::vector<std::string> r1_paths = split_nl(r1_paths_nl);
     const std::vector<std::string> r2_paths = split_nl(r2_paths_nl);
-    const bool is_paired = !r2_paths.empty();
+    bool is_paired = !r2_paths.empty();
+    const bool is_sra_input = (!is_paired && r1_paths.size() == 1 && is_sra_file_path(r1_paths[0]));
+    uint64_t sra_num_spots = 0;
+    bool sra_has_quality = false;
+    std::vector<SraSegmentInfo> sra_segments;
+    int sra_seg0 = 0, sra_seg1 = -1;
 
     static constexpr size_t MAX_CYCLE_TRACK = 200;
     struct StreamAcc {
@@ -2056,6 +2124,47 @@ int vernier_probe_fastqs(
         const size_t cap_r = static_cast<size_t>(std::min<uint64_t>(pilot_cap, max_reads));
         clean_s0.reserve(cap_r);
         raw_s0.reserve(cap_r);
+        if (is_sra_input) {
+            SraLayout sra_lay = inspect_sra_layout(r1_paths[0]);
+            sra_num_spots = sra_lay.num_spots;
+            sra_has_quality = sra_lay.has_quality;
+            sra_segments = sra_lay.segments;
+            sra_seg0 = sra_lay.seg0_idx;
+            sra_seg1 = sra_lay.seg1_idx;
+            is_paired = sra_lay.is_paired;
+            if (is_paired) { clean_s1.reserve(cap_r); raw_s1.reserve(cap_r); }
+            if (sra_num_spots == 0) {
+                term_reason = "empty_input";
+            } else {
+                SraCursor cur;
+                cur.open(r1_paths[0], /*need_qual=*/false, /*need_meta=*/true, 8ULL * 1024ULL * 1024ULL);
+                const uint64_t to_read = std::min<uint64_t>(max_reads, sra_num_spots);
+                std::string s0, q0, s1, q1;
+                for (uint64_t i = 0; i < to_read; ++i) {
+                    int64_t rid = cur.first_row + static_cast<int64_t>(i);
+                    if (!cur.read_spot(rid, sra_seg0, sra_seg1, false, false, s0, q0, s1, q1)) {
+                        throw std::runtime_error("libncbi-vdb: failed reading spot " + std::to_string(rid) + " in " + r1_paths[0]);
+                    }
+                    if (s0.empty() || (is_paired && s1.empty())) continue;
+                    reads_inspected++;
+                    acc0.observe(s0);
+                    if (is_paired) acc1.observe(s1);
+                    if (raw_s0.size() < pilot_cap) {
+                        raw_s0.push_back(s0);
+                        if (is_paired) raw_s1.push_back(s1);
+                    }
+                    if (clean_s0.size() < pilot_cap) {
+                        if (is_clean_seq(s0) && (!is_paired || is_clean_seq(s1))) {
+                            clean_s0.push_back(std::move(s0));
+                            if (is_paired) clean_s1.push_back(std::move(s1));
+                        } else {
+                            saw_skipped_n = true;
+                        }
+                    }
+                }
+                term_reason = (sra_num_spots > max_reads) ? "early_stop_limit" : "eof_clean";
+            }
+        } else {
         if (is_paired) { clean_s1.reserve(cap_r); raw_s1.reserve(cap_r); }
         size_t stdin_cnt = 0;
         for (const auto& p : r1_paths) if (p == "-") stdin_cnt++;
@@ -2157,6 +2266,7 @@ int vernier_probe_fastqs(
                 }
             }
         }
+        }
     } catch (const std::exception& e) {
         ok = false;
         err_msg = e.what();
@@ -2205,8 +2315,27 @@ int vernier_probe_fastqs(
     }
 
     std::ostringstream js;
+    std::string segs_js = "null";
+    if (is_sra_input) {
+        std::ostringstream sso;
+        sso << "[";
+        for (size_t i = 0; i < sra_segments.size(); ++i) {
+            if (i > 0) sso << ",";
+            sso << "{\"index\":" << sra_segments[i].seg_idx
+                << ",\"median_len\":" << sra_segments[i].median_len
+                << ",\"type\":\"" << ((sra_segments[i].read_type & 1u) ? "biological" : "technical") << "\""
+                << ",\"selected\":" << ((static_cast<int>(sra_segments[i].seg_idx) == sra_seg0 || static_cast<int>(sra_segments[i].seg_idx) == sra_seg1) ? "true" : "false")
+                << "}";
+        }
+        sso << "]";
+        segs_js = sso.str();
+    }
     js << "{\"ok\":" << (ok ? "true" : "false")
        << ",\"is_paired\":" << (is_paired ? "true" : "false")
+       << ",\"is_sra\":" << (is_sra_input ? "true" : "false")
+       << ",\"num_spots\":" << (is_sra_input && ok ? std::to_string(sra_num_spots) : std::string("null"))
+       << ",\"sra_has_quality\":" << (is_sra_input && ok ? (sra_has_quality ? "true" : "false") : std::string("null"))
+       << ",\"sra_segments\":" << segs_js
        << ",\"reads_inspected\":" << reads_inspected
        << ",\"max_reads_limit\":" << max_reads
        << ",\"header_ok\":" << (header_ok ? "true" : "false")
@@ -2221,6 +2350,835 @@ int vernier_probe_fastqs(
     if (stats_json_out) *stats_json_out = dup_cstr(js.str());
     if (pilot_blob_out) *pilot_blob_out = dup_cstr(pilot_blob);
     return ok ? 0 : 1;
+}
+
+
+const char* vernier_index_signature(void* h) {
+    auto* vh = static_cast<VernierHandle*>(h);
+    try {
+        if (vh->idx.genome.total_len == 0 || vh->idx.bucket_start.size() < 2) {
+            throw std::runtime_error("VERNIER index is not loaded or built");
+        }
+        vh->last_json = compute_index_sha256(vh->idx);
+        return vh->last_json.c_str();
+    } catch (const std::exception& e) { return set_err(vh, e.what()); }
+}
+
+// Unified paired/SRA mapper supporting:
+//   - Standard FASTQ pairs (r1_list_semi, r2_list_semi)
+//   - Native in-process .sra archives via optional dlopen("libncbi-vdb") (r1_list_semi = "file.sra", r2_list_semi = "")
+//   - 0-based half-open --spot-range [spot_start, spot_end) on .sra files
+//   - Raw unfiltered shard export (--emit-shards <path>) skipping cell calling/quantification
+const char* vernier_map_and_quantify_paired_ex(
+    void* h,
+    const char* r1_list_semi,
+    const char* r2_list_semi,
+    int cb_stream,
+    const char* cb_spans_str,
+    const char* umi_span_str,
+    const char* anchor_spec_cstr,
+    const char* whitelist_path,
+    int protocol_strand,
+    uint64_t max_reads,
+    int n_threads,
+    const char* out_sam_path,
+    int compute_isoforms,
+    uint64_t spot_start,
+    uint64_t spot_end,
+    const char* emit_shard_path,
+    const char* layout_json_cstr,
+    const char* source_id_cstr
+) {
+    auto* vh = static_cast<VernierHandle*>(h);
+    try {
+        const auto& idx = vh->idx;
+        if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2) {
+            throw std::runtime_error("VERNIER index is not loaded or built");
+        }
+        int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+        if (nt < 1) nt = 1;
+
+        auto r1_paths = split_str(r1_list_semi ? r1_list_semi : "", ';');
+        auto r2_paths = split_str(r2_list_semi ? r2_list_semi : "", ';');
+        const bool is_sra = (r1_paths.size() == 1 && r2_paths.empty() && is_sra_file_path(r1_paths[0]));
+        const bool has_spot_range = (spot_start > 0 || spot_end > 0);
+        const bool do_emit_shard = (emit_shard_path && emit_shard_path[0] != '\0');
+
+        if (!is_sra) {
+            if (has_spot_range) {
+                throw std::runtime_error("--spot-range START:END is only supported on local .sra inputs");
+            }
+            if (r1_paths.empty() || r1_paths.size() != r2_paths.size()) {
+                throw std::runtime_error("r1_paths and r2_paths must be non-empty and equal length");
+            }
+        } else {
+            if (has_spot_range && spot_end <= spot_start) {
+                throw std::runtime_error(
+                    "Invalid --spot-range: END (" + std::to_string(spot_end) +
+                    ") must be strictly greater than START (" + std::to_string(spot_start) + ")"
+                );
+            }
+        }
+
+        std::string anchor_spec = anchor_spec_cstr ? anchor_spec_cstr : "";
+        bool is_smartseq = (anchor_spec == "__PAIRED_NO_CB__");
+        bool is_ss3 = false;
+        std::string ss3_tag, ss3_spacer;
+        int ss3_umi_len = 0, ss3_tag_stream = 0;
+        std::string stag_anc;
+        int stag_l_trim = 0, stag_l_cb = 0, stag_r_trim = 0, stag_r_cb = 0, stag_umi = 0;
+        bool is_stagger = false;
+        if (!anchor_spec.empty() && !is_smartseq) {
+            auto parts = split_keep_empty(anchor_spec, ':');
+            if (parts.size() == 5 && parts[0] == "__SS3__") {
+                is_ss3 = true;
+                ss3_tag = parts[1];
+                ss3_umi_len = std::stoi(parts[2]);
+                ss3_spacer = parts[3];
+                ss3_tag_stream = std::stoi(parts[4]);
+            } else if (parts.size() == 6) {
+                stag_anc = parts[0];
+                stag_l_trim = std::stoi(parts[1]); stag_l_cb = std::stoi(parts[2]);
+                stag_r_trim = std::stoi(parts[3]); stag_r_cb = std::stoi(parts[4]);
+                stag_umi = std::stoi(parts[5]); is_stagger = true;
+            }
+        }
+
+        std::vector<std::pair<int, int>> cb_spans;
+        for (const auto& sp : split_str(cb_spans_str ? cb_spans_str : "", ',')) {
+            auto ab = split_str(sp, ':');
+            if (ab.size() != 2) throw std::runtime_error("Invalid cb_span: " + sp);
+            int a = std::stoi(ab[0]), b = std::stoi(ab[1]);
+            if (a < 0 || b <= a) throw std::runtime_error("Invalid cb_span bounds: " + sp);
+            cb_spans.push_back({a, b});
+        }
+        std::pair<int, int> umi_span{0, 0};
+        auto uab = split_str(umi_span_str ? umi_span_str : "", ':');
+        if (uab.size() == 2) {
+            umi_span = {std::stoi(uab[0]), std::stoi(uab[1])};
+            if (umi_span.first < 0 || umi_span.second < umi_span.first) throw std::runtime_error("Invalid umi_span bounds");
+        }
+
+        std::unordered_set<std::string> wl;
+        load_whitelist_file(whitelist_path, wl);
+
+        std::ofstream sam_out;
+        if (out_sam_path && out_sam_path[0]) {
+            sam_out.open(out_sam_path);
+            if (!sam_out) throw std::runtime_error("Cannot open SAM output path: " + std::string(out_sam_path));
+            sam_out << "@HD\tVN:1.6\tSO:unsorted\n";
+            for (const auto& c : idx.genome.chroms) sam_out << "@SQ\tSN:" << c.name << "\tLN:" << c.length << "\n";
+        }
+        const bool write_sam = sam_out.is_open();
+
+        constexpr size_t BATCH = 262144;
+        struct PairRecMeta {
+            uint64_t id_off, cb_off, umi_off, cdna_off;
+            uint32_t id_len, cb_len, umi_len, cdna_len;
+            uint8_t is_internal = 0;
+            int8_t read_strand = 99;
+        };
+        struct PairBatch {
+            std::vector<char> data;
+            std::vector<PairRecMeta> recs;
+            void clear() { data.clear(); recs.clear(); }
+            bool empty() const { return recs.empty(); }
+            size_t size() const { return recs.size(); }
+            void swap(PairBatch& o) noexcept { data.swap(o.data); recs.swap(o.recs); }
+            uint64_t append(const char* p, size_t n) {
+                uint64_t off = data.size();
+                if (n > 0) {
+                    data.resize(off + n);
+                    std::memcpy(data.data() + off, p, n);
+                }
+                return off;
+            }
+        };
+
+        uint64_t total_reads = 0, mapped_reads = 0, gene_assigned = 0;
+        uint64_t n_spliced = 0, n_unspliced = 0, n_ambig = 0;
+        uint64_t n_umi_reads = 0, n_internal_reads = 0;
+        const bool need_tech_q = is_ss3 || (!is_smartseq && (is_stagger ? stag_umi > 0 : umi_span.second > umi_span.first));
+        const bool need_q1 = is_ss3 ? (ss3_tag_stream == 0) : (need_tech_q && (cb_stream == 0));
+        const bool need_q2 = is_ss3 ? (ss3_tag_stream != 0) : (need_tech_q && (cb_stream != 0));
+
+        auto emit_pair_into = [&](
+            PairBatch& dst,
+            const std::string& cur_cell_label,
+            const std::string& id1, const std::string& s1, const std::string& q1,
+            const std::string& id2, const std::string& s2, const std::string& q2,
+            MinHashPilot* mhp_ptr,
+            std::string& cb_tmp, std::string& umi_tmp, std::string& umiq_tmp,
+            uint64_t& loc_umi_reads, uint64_t& loc_int_reads
+        ) {
+            if (is_ss3) {
+                const std::string& t_s = (ss3_tag_stream == 0) ? s1 : s2;
+                const std::string& t_q = (ss3_tag_stream == 0) ? q1 : q2;
+                const std::string& m_s = (ss3_tag_stream == 0) ? s2 : s1;
+                if (mhp_ptr && m_s.size() >= 20) mhp_ptr->consider(m_s);
+                const std::string t_id = (ss3_tag_stream == 0) ? (id1 + "/1") : (id2 + "/2");
+                const std::string m_id = (ss3_tag_stream == 0) ? (id2 + "/2") : (id1 + "/1");
+                const int8_t tag_st = (protocol_strand == 0) ? 0 : ((protocol_strand == -1) ? -1 : 1);
+                const int8_t mate_st = static_cast<int8_t>(-tag_st);
+                if (match_ss3_prefix(t_s, ss3_tag, ss3_umi_len, ss3_spacer)) {
+                    umi_tmp.assign(t_s, ss3_tag.size(), ss3_umi_len);
+                    umiq_tmp.clear();
+                    if (ss3_tag.size() + ss3_umi_len <= t_q.size()) umiq_tmp.assign(t_q, ss3_tag.size(), ss3_umi_len);
+                    if (umi_is_valid(umi_tmp, umiq_tmp)) {
+                        size_t trim = ss3_tag.size() + static_cast<size_t>(ss3_umi_len) + ss3_spacer.size();
+                        size_t tlen = (t_s.size() > trim) ? (t_s.size() - trim) : 0;
+                        if (tlen >= 20) {
+                            uint64_t io = write_sam ? dst.append(t_id.data(), t_id.size()) : 0;
+                            uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
+                            uint64_t uo = dst.append(umi_tmp.data(), umi_tmp.size());
+                            uint64_t so = dst.append(t_s.data() + trim, tlen);
+                            dst.recs.push_back({io, co, uo, so, write_sam ? uint32_t(t_id.size()) : 0U, uint32_t(cur_cell_label.size()), uint32_t(umi_tmp.size()), uint32_t(tlen), 0, tag_st});
+                        }
+                        if (m_s.size() >= 20) {
+                            uint64_t io = write_sam ? dst.append(m_id.data(), m_id.size()) : 0;
+                            uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
+                            uint64_t uo = dst.append(umi_tmp.data(), umi_tmp.size());
+                            uint64_t so = dst.append(m_s.data(), m_s.size());
+                            dst.recs.push_back({io, co, uo, so, write_sam ? uint32_t(m_id.size()) : 0U, uint32_t(cur_cell_label.size()), uint32_t(umi_tmp.size()), uint32_t(m_s.size()), 0, mate_st});
+                        }
+                        loc_umi_reads++;
+                    }
+                } else {
+                    if (s1.size() >= 20) {
+                        std::string id1_1 = id1 + "/1";
+                        uint64_t io = write_sam ? dst.append(id1_1.data(), id1_1.size()) : 0;
+                        uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
+                        uint64_t so = dst.append(s1.data(), s1.size());
+                        dst.recs.push_back({io, co, 0, so, write_sam ? uint32_t(id1_1.size()) : 0U, uint32_t(cur_cell_label.size()), 0U, uint32_t(s1.size()), 1, 0});
+                    }
+                    if (s2.size() >= 20) {
+                        std::string id2_2 = id2 + "/2";
+                        uint64_t io = write_sam ? dst.append(id2_2.data(), id2_2.size()) : 0;
+                        uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
+                        uint64_t so = dst.append(s2.data(), s2.size());
+                        dst.recs.push_back({io, co, 0, so, write_sam ? uint32_t(id2_2.size()) : 0U, uint32_t(cur_cell_label.size()), 0U, uint32_t(s2.size()), 1, 0});
+                    }
+                    loc_int_reads++;
+                }
+            } else if (is_smartseq) {
+                if (mhp_ptr && s1.size() >= 20) mhp_ptr->consider(s1);
+                if (s1.size() >= 20) {
+                    uint64_t io = write_sam ? dst.append((id1 + "/1").data(), id1.size() + 2) : 0;
+                    uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
+                    uint64_t so = dst.append(s1.data(), s1.size());
+                    dst.recs.push_back({io, co, 0, so, write_sam ? uint32_t(id1.size() + 2) : 0U, uint32_t(cur_cell_label.size()), 0U, uint32_t(s1.size())});
+                }
+                if (s2.size() >= 20) {
+                    uint64_t io = write_sam ? dst.append((id2 + "/2").data(), id2.size() + 2) : 0;
+                    uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
+                    uint64_t so = dst.append(s2.data(), s2.size());
+                    dst.recs.push_back({io, co, 0, so, write_sam ? uint32_t(id2.size() + 2) : 0U, uint32_t(cur_cell_label.size()), 0U, uint32_t(s2.size())});
+                }
+            } else {
+                const std::string& tech = (cb_stream == 0) ? s1 : s2;
+                const std::string& tech_q = (cb_stream == 0) ? q1 : q2;
+                const std::string& cdna = (cb_stream == 0) ? s2 : s1;
+                if (mhp_ptr && cdna.size() >= 20) mhp_ptr->consider(cdna);
+                cb_tmp.clear(); umi_tmp.clear(); umiq_tmp.clear();
+                bool ok_cb = true;
+                if (is_stagger) {
+                    size_t pos_a = tech.find(stag_anc);
+                    if (pos_a == std::string::npos || int(pos_a) < stag_l_trim + stag_l_cb ||
+                        pos_a + stag_anc.size() + stag_r_trim + stag_r_cb + stag_umi > tech.size()) ok_cb = false;
+                    else {
+                        cb_tmp.append(tech, pos_a - stag_l_trim - stag_l_cb, stag_l_cb);
+                        cb_tmp.append(tech, pos_a + stag_anc.size() + stag_r_trim, stag_r_cb);
+                        if (stag_umi > 0) {
+                            size_t u0 = pos_a + stag_anc.size() + stag_r_trim + stag_r_cb;
+                            umi_tmp.assign(tech, u0, stag_umi);
+                            if (u0 + stag_umi <= tech_q.size()) umiq_tmp.assign(tech_q, u0, stag_umi);
+                        }
+                    }
+                } else {
+                    for (auto& [a, b] : cb_spans) {
+                        if (b > int(tech.size())) { ok_cb = false; break; }
+                        cb_tmp.append(tech, a, b - a);
+                    }
+                    if (umi_span.second > umi_span.first) {
+                        if (umi_span.second > int(tech.size())) ok_cb = false;
+                        else {
+                            umi_tmp.assign(tech, umi_span.first, umi_span.second - umi_span.first);
+                            if (umi_span.second <= int(tech_q.size()))
+                                umiq_tmp.assign(tech_q, umi_span.first, umi_span.second - umi_span.first);
+                        }
+                    }
+                }
+                if (ok_cb && cb_has_valid_bases(cb_tmp) && umi_is_valid(umi_tmp, umiq_tmp) && cdna.size() >= 20) {
+                    uint64_t io = write_sam ? dst.append(id1.data(), id1.size()) : 0;
+                    uint64_t co = dst.append(cb_tmp.data(), cb_tmp.size());
+                    uint64_t uo = dst.append(umi_tmp.data(), umi_tmp.size());
+                    uint64_t so = dst.append(cdna.data(), cdna.size());
+                    dst.recs.push_back({io, co, uo, so, write_sam ? uint32_t(id1.size()) : 0U, uint32_t(cb_tmp.size()), uint32_t(umi_tmp.size()), uint32_t(cdna.size())});
+                }
+            }
+        };
+
+        MolAccumulator mol_acc, internal_acc, full_iso_acc;
+        mol_acc.single_gene_eq_id.assign(idx.gtf.genes.size(), UINT32_MAX);
+        if (is_ss3) {
+            internal_acc.single_gene_eq_id.assign(idx.gtf.genes.size(), UINT32_MAX);
+            if (compute_isoforms) full_iso_acc.single_gene_eq_id.assign(idx.gtf.genes.size(), UINT32_MAX);
+        }
+        for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) mol_acc.cb_counts_sh[sh].reserve(4096);
+
+        struct BatchHit {
+            uint32_t rec_idx;
+            uint64_t cb_pk;
+            uint64_t umi_pk;
+            uint32_t g_off, g_len;
+            uint32_t t_off, t_len;
+            uint8_t status;
+            float pep;
+        };
+        struct ThreadBatch {
+            std::vector<BatchHit> hits;
+            std::vector<uint32_t> g_buf, t_buf;
+            std::vector<uint8_t> gm_buf, gw_buf;
+            uint64_t umi_base_cnt[4]{};
+            uint64_t umi_len_sum = 0, umi_n_obs = 0;
+            size_t min_umi_len = SIZE_MAX, max_umi_len = 0;
+        };
+        std::vector<ThreadBatch> tls_b(nt);
+        for (auto& a : tls_b) { a.hits.reserve(16384); a.g_buf.reserve(24576); a.gm_buf.reserve(24576); a.gw_buf.reserve(24576); a.t_buf.reserve(65536); }
+        std::vector<PackedRec> stage_shards[MolAccumulator::N_SHARDS];
+        for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) stage_shards[sh].reserve(BATCH / MolAccumulator::N_SHARDS + 1024);
+        std::vector<std::string> tls_sam(nt);
+
+        PilotCalibration cal{};
+        double t0 = 0.0;
+        uint64_t eff_spot_start = spot_start;
+        uint64_t eff_spot_end = spot_end;
+
+        auto process_batch = [&](PairBatch& batch) {
+            if (batch.empty()) return;
+            uint64_t bm = 0, bg = 0, bs = 0, bu = 0, ba = 0;
+            const char* bdata = batch.data.data();
+            const size_t nrec = batch.size();
+            #pragma omp parallel num_threads(nt) reduction(+:bm,bg,bs,bu,ba)
+            {
+                int tid = omp_get_thread_num();
+                auto& ar = tls_b[tid];
+                ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
+                ar.umi_base_cnt[0] = ar.umi_base_cnt[1] = ar.umi_base_cnt[2] = ar.umi_base_cnt[3] = 0;
+                ar.umi_len_sum = 0; ar.umi_n_obs = 0; ar.min_umi_len = SIZE_MAX; ar.max_umi_len = 0;
+                auto& lsam = tls_sam[tid];
+                std::string seq_tmp;
+                seq_tmp.reserve(256);
+                #pragma omp for schedule(dynamic, 32)
+                for (size_t i = 0; i < nrec; ++i) {
+                    const auto& rec = batch.recs[i];
+                    seq_tmp.assign(bdata + rec.cdna_off, rec.cdna_len);
+                    int8_t eff_st = (rec.read_strand == 99) ? cal.inferred_strand : rec.read_strand;
+                    auto r = align_read_fast(seq_tmp, idx, cal.sm, eff_st);
+                    apply_null_gate(seq_tmp, r, idx, cal, fnv1a_hash(seq_tmp));
+                    if (!r.mapped) continue;
+                    bm++;
+                    if (write_sam) {
+                        double diff_mm = (r.second_score > -1e8) ? std::max(0.0, r.score - r.second_score) : 60.0;
+                        double p_mm = 1.0 / (1.0 + std::exp(0.693147 * diff_mm));
+                        int mapq = std::clamp(int(-10.0 * std::log10(std::max(1e-6, std::max(r.pep, p_mm)))), 0, 60);
+                        lsam.append(bdata + rec.id_off, rec.id_len);
+                        lsam += "\t" + std::to_string(r.is_rc ? 16 : 0) + "\t" +
+                                idx.genome.chroms[r.chrom_idx].name + "\t" + std::to_string(r.ref_start + 1) + "\t" +
+                                std::to_string(mapq) + "\t" + format_cigar(r.cigar) + "\t*\t0\t0\t" +
+                                (r.is_rc ? revcomp(seq_tmp) : seq_tmp) + "\t*\tCB:Z:";
+                        lsam.append(bdata + rec.cb_off, rec.cb_len);
+                        lsam += "\tUB:Z:";
+                        lsam.append(bdata + rec.umi_off, rec.umi_len);
+                        lsam.push_back('\n');
+                    }
+                    if (!r.gene_hits.empty()) {
+                        bg++;
+                        if (r.splice_status == 0) bs++;
+                        else if (r.splice_status == 1) bu++;
+                        else ba++;
+                        uint64_t cb_pk = UINT64_MAX, umi_pk = UINT64_MAX;
+                        pack_dna_inline_ptr(bdata + rec.cb_off, rec.cb_len, cb_pk);
+                        const char* up = bdata + rec.umi_off;
+                        const size_t ul = rec.umi_len;
+                        pack_dna_inline_ptr(up, ul, umi_pk);
+                        if (ul > 0) {
+                            ar.umi_n_obs++;
+                            ar.umi_len_sum += ul;
+                            if (ul < ar.min_umi_len) ar.min_umi_len = ul;
+                            if (ul > ar.max_umi_len) ar.max_umi_len = ul;
+                            for (size_t ui = 0; ui < ul; ++ui) {
+                                uint8_t b = base2bit(up[ui]);
+                                if (b < 4) ar.umi_base_cnt[b]++;
+                            }
+                        }
+                        uint32_t go = static_cast<uint32_t>(ar.g_buf.size()), gl = static_cast<uint32_t>(r.gene_hits.size());
+                        ar.g_buf.insert(ar.g_buf.end(), r.gene_hits.begin(), r.gene_hits.end());
+                        if (r.gene_splice_mask.size() == gl) ar.gm_buf.insert(ar.gm_buf.end(), r.gene_splice_mask.begin(), r.gene_splice_mask.end());
+                        else ar.gm_buf.insert(ar.gm_buf.end(), gl, static_cast<uint8_t>(1u << std::min<uint8_t>(2, r.splice_status)));
+                        if (r.gene_weight_q8.size() == gl) ar.gw_buf.insert(ar.gw_buf.end(), r.gene_weight_q8.begin(), r.gene_weight_q8.end());
+                        else ar.gw_buf.insert(ar.gw_buf.end(), gl, uint8_t(255));
+                        uint32_t to = 0, tl = 0;
+                        if (compute_isoforms) {
+                            to = static_cast<uint32_t>(ar.t_buf.size()); tl = static_cast<uint32_t>(r.tx_hits.size());
+                            ar.t_buf.insert(ar.t_buf.end(), r.tx_hits.begin(), r.tx_hits.end());
+                        }
+                        ar.hits.push_back({static_cast<uint32_t>(i), cb_pk, umi_pk, go, gl, to, tl, r.splice_status, static_cast<float>(r.pep)});
+                    }
+                }
+            }
+            mapped_reads += bm; gene_assigned += bg; n_spliced += bs; n_unspliced += bu; n_ambig += ba;
+            for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) stage_shards[sh].clear();
+            if (__builtin_expect(is_ss3, 0)) {
+                std::vector<uint32_t> tmp_g, tmp_t;
+                std::vector<uint8_t> tmp_gm, tmp_gw;
+                for (int t_i = 0; t_i < nt; ++t_i) {
+                    auto& ar = tls_b[t_i];
+                    for (const auto& bh : ar.hits) {
+                        const auto& rec = batch.recs[bh.rec_idx];
+                        std::string cb_s(bdata + rec.cb_off, rec.cb_len);
+                        std::string umi_s(bdata + rec.umi_off, rec.umi_len);
+                        tmp_g.assign(ar.g_buf.begin() + bh.g_off, ar.g_buf.begin() + bh.g_off + bh.g_len);
+                        tmp_gm.assign(ar.gm_buf.begin() + bh.g_off, ar.gm_buf.begin() + bh.g_off + bh.g_len);
+                        tmp_gw.assign(ar.gw_buf.begin() + bh.g_off, ar.gw_buf.begin() + bh.g_off + bh.g_len);
+                        if (compute_isoforms && bh.t_len > 0) tmp_t.assign(ar.t_buf.begin() + bh.t_off, ar.t_buf.begin() + bh.t_off + bh.t_len);
+                        else tmp_t.clear();
+                        if (rec.is_internal) {
+                            internal_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
+                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
+                        } else {
+                            mol_acc.add(cb_s, umi_s, tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
+                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
+                        }
+                    }
+                    ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
+                    if (write_sam && !tls_sam[t_i].empty()) { sam_out << tls_sam[t_i]; tls_sam[t_i].clear(); }
+                }
+                batch.clear();
+                return;
+            }
+            for (int t_i = 0; t_i < nt; ++t_i) {
+                auto& ar = tls_b[t_i];
+                for (int b = 0; b < 4; ++b) mol_acc.umi_base_cnt[b] += ar.umi_base_cnt[b];
+                mol_acc.umi_len_sum += ar.umi_len_sum;
+                mol_acc.umi_n_obs += ar.umi_n_obs;
+                if (ar.min_umi_len < mol_acc.min_umi_len) mol_acc.min_umi_len = ar.min_umi_len;
+                if (ar.max_umi_len > mol_acc.max_umi_len) mol_acc.max_umi_len = ar.max_umi_len;
+                for (const auto& bh : ar.hits) {
+                    uint64_t cb_pk = bh.cb_pk;
+                    uint64_t umi_pk = bh.umi_pk;
+                    if (__builtin_expect(cb_pk == UINT64_MAX, 0)) {
+                        const auto& rec = batch.recs[bh.rec_idx];
+                        cb_pk = mol_acc.encode_cb(std::string(bdata + rec.cb_off, rec.cb_len));
+                    }
+                    if (__builtin_expect(umi_pk == UINT64_MAX, 0)) {
+                        const auto& rec = batch.recs[bh.rec_idx];
+                        umi_pk = mol_acc.encode_umi(std::string(bdata + rec.umi_off, rec.umi_len));
+                    }
+                    uint32_t gid = mol_acc.intern_gene_eq_raw(
+                        ar.g_buf.data() + bh.g_off, bh.g_len, bh.status,
+                        ar.gm_buf.data() + bh.g_off, ar.gw_buf.data() + bh.g_off);
+                    uint32_t tid = (compute_isoforms && bh.t_len > 0)
+                        ? mol_acc.intern_tx_eq_raw(ar.t_buf.data() + bh.t_off, bh.t_len) : UINT32_MAX;
+                    uint32_t sh = mol_acc.shard_for(cb_pk);
+                    stage_shards[sh].push_back({cb_pk, umi_pk, gid, tid, uint32_t(bh.status), bh.pep});
+                }
+                ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
+                if (write_sam && !tls_sam[t_i].empty()) { sam_out << tls_sam[t_i]; tls_sam[t_i].clear(); }
+            }
+            #pragma omp parallel for num_threads(std::min<int>(nt, MolAccumulator::N_SHARDS)) schedule(static)
+            for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
+                const auto& stg = stage_shards[sh];
+                if (stg.empty()) continue;
+                auto& cm = mol_acc.cb_counts_sh[sh];
+                for (const auto& pr : stg) cm[pr.cb_pk]++;
+                auto& dst_sb = mol_acc.shard_bufs[sh];
+                dst_sb.insert(dst_sb.end(), stg.begin(), stg.end());
+            }
+            mol_acc.total_recs += bg;
+            if (!mol_acc.spilled && mol_acc.total_recs >= mol_acc.spill_threshold) mol_acc.trigger_spill();
+            else if (mol_acc.spilled) {
+                for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
+                    if (mol_acc.shard_bufs[sh].size() >= 8192) mol_acc.flush_shard_to_disk(sh);
+                }
+            }
+            batch.clear();
+        };
+
+        if (is_sra) {
+            const std::string& sra_path = r1_paths[0];
+            SraLayout slay = inspect_sra_layout(sra_path);
+            if (!slay.is_paired) {
+                throw std::runtime_error("Input .sra archive has only 1 read segment (not paired): " + sra_path);
+            }
+            if (has_spot_range) {
+                if (spot_start >= slay.num_spots) {
+                    throw std::runtime_error(
+                        "--spot-range START (" + std::to_string(spot_start) +
+                        ") is >= total spots (" + std::to_string(slay.num_spots) + ") in " + sra_path
+                    );
+                }
+                eff_spot_start = spot_start;
+                eff_spot_end = std::min<uint64_t>(spot_end, slay.num_spots);
+            } else {
+                eff_spot_start = 0;
+                eff_spot_end = (max_reads > 0) ? std::min<uint64_t>(max_reads, slay.num_spots) : slay.num_spots;
+            }
+
+            const uint64_t pilot_end = (!has_spot_range && max_reads > 0)
+                ? std::min<uint64_t>(max_reads, slay.num_spots)
+                : slay.num_spots;
+            const int cdna_seg = is_ss3
+                ? ((ss3_tag_stream == 0) ? slay.seg1_idx : slay.seg0_idx)
+                : (is_smartseq ? slay.seg0_idx : ((cb_stream == 0) ? slay.seg1_idx : slay.seg0_idx));
+
+            const int p_nt = std::min<int>(nt, static_cast<int>(std::max<uint64_t>(1, pilot_end / 10000ULL)));
+            std::vector<MinHashPilot> tls_mhp;
+            tls_mhp.reserve(static_cast<size_t>(p_nt));
+            for (int i = 0; i < p_nt; ++i) tls_mhp.emplace_back(1000);
+            std::string p_err;
+            uint64_t pilot_spots_read = 0;
+            #pragma omp parallel for num_threads(p_nt) schedule(static, 1) reduction(+:pilot_spots_read)
+            for (int part = 0; part < p_nt; ++part) {
+                uint64_t lo = (pilot_end * static_cast<uint64_t>(part)) / static_cast<uint64_t>(p_nt);
+                uint64_t hi = (pilot_end * static_cast<uint64_t>(part + 1)) / static_cast<uint64_t>(p_nt);
+                try {
+                    SraCursor cur;
+                    cur.open(sra_path, /*need_qual=*/false, /*need_meta=*/true, 16ULL * 1024ULL * 1024ULL);
+                    std::string ps, pq, dummy1, dummy2;
+                    auto& lm = tls_mhp[static_cast<size_t>(part)];
+                    for (uint64_t idx_s = lo; idx_s < hi; ++idx_s) {
+                        int64_t rid = slay.first_row + static_cast<int64_t>(idx_s);
+                        if (cur.read_spot(rid, cdna_seg, -1, false, false, ps, pq, dummy1, dummy2)) {
+                            pilot_spots_read++;
+                            if (ps.size() >= 20) lm.consider(ps);
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    #pragma omp critical(sra_perr)
+                    { if (p_err.empty()) p_err = e.what(); }
+                }
+            }
+            if (!p_err.empty()) throw std::runtime_error(p_err);
+            if (pilot_spots_read != pilot_end) {
+                throw std::runtime_error("Internal error: .sra pilot read count mismatch (" +
+                                         std::to_string(pilot_spots_read) + " vs " + std::to_string(pilot_end) + ")");
+            }
+            MinHashPilot mhp(1000);
+            for (auto& lm : tls_mhp) {
+                for (const auto& s : lm.extract()) mhp.consider(s);
+            }
+            auto pilot = mhp.extract();
+            cal = run_pilot_calibration(pilot, idx, static_cast<int8_t>(protocol_strand), nt);
+
+            t0 = omp_get_wtime();
+            const std::string cell_label = file_stem(sra_path);
+            const int r_nt = std::min<int>(nt, static_cast<int>(std::max<uint64_t>(1, (eff_spot_end - eff_spot_start) / 4096ULL)));
+            std::vector<SraCursor> cursors(static_cast<size_t>(r_nt));
+            for (int i = 0; i < r_nt; ++i) {
+                cursors[static_cast<size_t>(i)].open(sra_path, /*need_qual=*/need_tech_q, /*need_meta=*/true, 16ULL * 1024ULL * 1024ULL);
+            }
+            std::vector<PairBatch> t_batches(static_cast<size_t>(r_nt));
+            for (auto& tb : t_batches) {
+                tb.recs.reserve(BATCH / static_cast<size_t>(r_nt) + 1024);
+                tb.data.reserve((BATCH / static_cast<size_t>(r_nt) + 1024) * 140);
+            }
+
+            PairBatch cur_batch;
+            cur_batch.recs.reserve(BATCH);
+            cur_batch.data.reserve(BATCH * 140);
+
+            for (uint64_t chunk_lo = eff_spot_start; chunk_lo < eff_spot_end; chunk_lo += BATCH) {
+                const uint64_t chunk_hi = std::min<uint64_t>(chunk_lo + BATCH, eff_spot_end);
+                const uint64_t chunk_n = chunk_hi - chunk_lo;
+                std::string r_err;
+                uint64_t c_umi = 0, c_int = 0;
+
+                uint64_t chunk_spots_read = 0;
+                #pragma omp parallel for num_threads(r_nt) schedule(static, 1) reduction(+:c_umi,c_int,chunk_spots_read)
+                for (int part = 0; part < r_nt; ++part) {
+                    auto& dst = t_batches[static_cast<size_t>(part)];
+                    dst.clear();
+                    uint64_t lo = chunk_lo + (chunk_n * static_cast<uint64_t>(part)) / static_cast<uint64_t>(r_nt);
+                    uint64_t hi = chunk_lo + (chunk_n * static_cast<uint64_t>(part + 1)) / static_cast<uint64_t>(r_nt);
+                    std::string id1, s1, q1, s2, q2, cb_tmp, umi_tmp, umiq_tmp;
+                    uint64_t lu = 0, li = 0, lread = 0;
+                    try {
+                        const auto& cur = cursors[static_cast<size_t>(part)];
+                        for (uint64_t sp_i = lo; sp_i < hi; ++sp_i) {
+                            int64_t rid = slay.first_row + static_cast<int64_t>(sp_i);
+                            if (!cur.read_spot(rid, slay.seg0_idx, slay.seg1_idx, need_q1, need_q2, s1, q1, s2, q2)) {
+                                throw std::runtime_error("libncbi-vdb: read failed at spot " + std::to_string(rid));
+                            }
+                            lread++;
+                            if (write_sam) id1 = cell_label + "." + std::to_string(rid);
+                            emit_pair_into(dst, cell_label, id1, s1, q1, id1, s2, q2, nullptr, cb_tmp, umi_tmp, umiq_tmp, lu, li);
+                        }
+                    } catch (const std::exception& e) {
+                        #pragma omp critical(sra_rerr)
+                        { if (r_err.empty()) r_err = e.what(); }
+                    }
+                    c_umi += lu;
+                    c_int += li;
+                    chunk_spots_read += lread;
+                }
+                if (!r_err.empty()) throw std::runtime_error(r_err);
+                if (chunk_spots_read != chunk_n) {
+                    throw std::runtime_error("Internal error: .sra batch read count mismatch (" +
+                                             std::to_string(chunk_spots_read) + " vs " + std::to_string(chunk_n) + ")");
+                }
+                total_reads += chunk_spots_read;
+                n_umi_reads += c_umi;
+                n_internal_reads += c_int;
+
+                cur_batch.clear();
+                for (int t_i = 0; t_i < r_nt; ++t_i) {
+                    const auto& tb = t_batches[static_cast<size_t>(t_i)];
+                    if (tb.empty()) continue;
+                    const uint64_t base_off = static_cast<uint64_t>(cur_batch.data.size());
+                    cur_batch.data.insert(cur_batch.data.end(), tb.data.begin(), tb.data.end());
+                    for (auto rec : tb.recs) {
+                        if (rec.id_len > 0) rec.id_off += base_off;
+                        if (rec.cb_len > 0) rec.cb_off += base_off;
+                        if (rec.umi_len > 0) rec.umi_off += base_off;
+                        if (rec.cdna_len > 0) rec.cdna_off += base_off;
+                        cur_batch.recs.push_back(rec);
+                    }
+                }
+                process_batch(cur_batch);
+            }
+        } else {
+            PairBatch cur_batch, next_batch;
+            cur_batch.recs.reserve(BATCH); cur_batch.data.reserve(BATCH * 140);
+            next_batch.recs.reserve(BATCH); next_batch.data.reserve(BATCH * 140);
+
+            size_t fi = 0;
+            std::unique_ptr<GzFastqReader> f1, f2;
+            std::string cur_cell_label;
+
+            auto fill_next = [&](PairBatch& dst, MinHashPilot* mhp_ptr) {
+                dst.clear();
+                std::string id1, s1, q1, id2, s2, q2, cb_tmp, umi_tmp, umiq_tmp;
+                while (dst.size() < BATCH && (max_reads == 0 || total_reads < max_reads)) {
+                    while (!f1 && fi < r1_paths.size()) {
+                        cur_cell_label = file_stem(r1_paths[fi]);
+                        f1 = std::make_unique<GzFastqReader>(r1_paths[fi]);
+                        f2 = std::make_unique<GzFastqReader>(r2_paths[fi]);
+                        fi++;
+                    }
+                    if (!f1) break;
+                    bool ok1 = f1->next_read_fast(write_sam, need_q1, id1, s1, q1);
+                    bool ok2 = f2->next_read_fast(write_sam && (is_smartseq || is_ss3), need_q2, id2, s2, q2);
+                    if (ok1 != ok2) {
+                        throw std::runtime_error("Paired FASTQ record count mismatch (R1/R2 desync or truncated mate)");
+                    }
+                    if (!ok1) {
+                        f1.reset(); f2.reset();
+                        continue;
+                    }
+                    total_reads++;
+                    emit_pair_into(dst, cur_cell_label, id1, s1, q1, id2, s2, q2, mhp_ptr, cb_tmp, umi_tmp, umiq_tmp, n_umi_reads, n_internal_reads);
+                }
+            };
+
+            bool any_stream = false;
+            for (const auto& p : r1_paths) if (is_non_seekable_path(p)) { any_stream = true; break; }
+            if (!any_stream) {
+                for (const auto& p : r2_paths) if (is_non_seekable_path(p)) { any_stream = true; break; }
+            }
+            MinHashPilot mhp(1000);
+            if (any_stream) {
+                fill_next(cur_batch, &mhp);
+            } else {
+                const auto& cdna_paths = is_ss3 ? ((ss3_tag_stream == 0) ? r2_paths : r1_paths) : (is_smartseq ? r1_paths : ((cb_stream == 0) ? r2_paths : r1_paths));
+                uint64_t seen = 0;
+                std::string pid, ps, pq;
+                for (const auto& cp_path : cdna_paths) {
+                    GzFastqReader fc(cp_path);
+                    while (fc.next_read_fast(false, false, pid, ps, pq)) {
+                        if (ps.size() >= 20) mhp.consider(ps);
+                        if (max_reads > 0 && ++seen >= max_reads) break;
+                    }
+                    if (max_reads > 0 && seen >= max_reads) break;
+                }
+            }
+            auto pilot = mhp.extract();
+            cal = run_pilot_calibration(pilot, idx, static_cast<int8_t>(protocol_strand), nt);
+
+            t0 = omp_get_wtime();
+            if (!any_stream) fill_next(cur_batch, nullptr);
+
+            struct ThreadJoiner {
+                std::thread th;
+                ~ThreadJoiner() { if (th.joinable()) th.join(); }
+            };
+            std::exception_ptr io_err = nullptr;
+            while (!cur_batch.empty()) {
+                {
+                    ThreadJoiner reader_th{std::thread([&]() {
+                        try { fill_next(next_batch, nullptr); } catch (...) { io_err = std::current_exception(); }
+                    })};
+                    process_batch(cur_batch);
+                }
+                if (io_err) std::rethrow_exception(io_err);
+                cur_batch.swap(next_batch);
+            }
+        }
+
+        mol_acc.merge_shard_cb_counts();
+        double map_sec = omp_get_wtime() - t0;
+        tls_b.clear(); tls_b.shrink_to_fit();
+
+        if (do_emit_shard) {
+            ShardHeaderMeta smeta;
+            smeta.version = VERNIER_SHARD_VERSION;
+            smeta.flags = 0;
+            if (is_ss3) smeta.flags |= SHARD_FLAG_IS_SS3;
+            if (compute_isoforms) smeta.flags |= SHARD_FLAG_COMPUTE_ISOFORMS;
+            if (has_spot_range) smeta.flags |= SHARD_FLAG_HAS_SPOT_RANGE;
+            smeta.index_sha256 = compute_index_sha256(idx);
+            smeta.n_genes = static_cast<uint32_t>(idx.gtf.genes.size());
+            smeta.n_txs = static_cast<uint32_t>(idx.gtf.transcripts.size());
+            smeta.layout_json = (layout_json_cstr && layout_json_cstr[0]) ? std::string(layout_json_cstr) : std::string("{}");
+            smeta.source_id = (source_id_cstr && source_id_cstr[0]) ? std::string(source_id_cstr) : file_stem(r1_paths[0]);
+            smeta.spot_start = eff_spot_start;
+            smeta.spot_end = eff_spot_end;
+            smeta.total_reads = total_reads;
+            smeta.mapped_reads = mapped_reads;
+            smeta.gene_assigned = gene_assigned;
+            smeta.n_spliced = n_spliced;
+            smeta.n_unspliced = n_unspliced;
+            smeta.n_ambig = n_ambig;
+            smeta.n_umi_reads = n_umi_reads;
+            smeta.n_internal_reads = n_internal_reads;
+            smeta.inferred_strand = static_cast<int32_t>(cal.inferred_strand);
+
+            write_vernier_shard(
+                emit_shard_path, smeta, mol_acc,
+                is_ss3 ? &internal_acc : nullptr,
+                (is_ss3 && compute_isoforms) ? &full_iso_acc : nullptr
+            );
+
+            std::ostringstream os;
+            os << "{\"emitted_shard\":true,\"shard_path\":\"" << json_escape(emit_shard_path) << "\""
+               << ",\"index_sha256\":\"" << smeta.index_sha256 << "\""
+               << ",\"spot_start\":" << smeta.spot_start << ",\"spot_end\":" << smeta.spot_end
+               << ",\"total_reads\":" << total_reads << ",\"mapped_reads\":" << mapped_reads
+               << ",\"gene_assigned\":" << gene_assigned << ",\"n_spliced\":" << n_spliced
+               << ",\"n_unspliced\":" << n_unspliced << ",\"n_ambiguous\":" << n_ambig
+               << ",\"inferred_strand\":" << int(cal.inferred_strand) << ",\"est_err_rate\":" << cal.est_err_rate
+               << ",\"elapsed_sec\":" << map_sec << ",\"reads_per_sec\":" << (total_reads / std::max(1e-6, map_sec))
+               << ",\"n_umi_reads\":" << n_umi_reads << ",\"n_internal_reads\":" << n_internal_reads << "}";
+            vh->last_json = os.str();
+            return vh->last_json.c_str();
+        }
+
+        double intern_sec = 0.0;
+        if (is_ss3) {
+            QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false);
+            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false);
+            QuantResult qr_f;
+            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true);
+            merge_ss3_quant_results(qr_u, qr_i, compute_isoforms ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
+            vh->last_qr = std::move(qr_u);
+        } else {
+            vh->last_qr = run_native_quantification(
+                mol_acc,
+                static_cast<uint32_t>(idx.gtf.genes.size()),
+                static_cast<uint32_t>(idx.gtf.transcripts.size()),
+                true, wl.empty() ? nullptr : &wl, true, nt, compute_isoforms != 0
+            );
+        }
+        vh->last_obs_blob.clear();
+        for (const auto& s : vh->last_qr.obs_names) { vh->last_obs_blob += s; vh->last_obs_blob.push_back('\n'); }
+
+        std::ostringstream os;
+        os << "{\"total_reads\":" << total_reads << ",\"mapped_reads\":" << mapped_reads
+           << ",\"gene_assigned\":" << gene_assigned << ",\"n_spliced\":" << n_spliced
+           << ",\"n_unspliced\":" << n_unspliced << ",\"n_ambiguous\":" << n_ambig
+           << ",\"inferred_strand\":" << int(cal.inferred_strand) << ",\"est_err_rate\":" << cal.est_err_rate
+           << ",\"elapsed_sec\":" << map_sec << ",\"quant_sec\":" << (vh->last_qr.quant_sec + intern_sec)
+           << ",\"reads_per_sec\":" << (total_reads / std::max(1e-6, map_sec))
+           << ",\"umi_m_eff\":" << vh->last_qr.umi_m_eff << ",\"n_oversaturated_entries\":" << vh->last_qr.n_oversaturated_entries
+           << ",\"used_disk_spill\":" << (vh->last_qr.used_disk_spill ? "true" : "false")
+           << ",\"n_umi_reads\":" << n_umi_reads << ",\"n_internal_reads\":" << n_internal_reads << "}";
+        vh->last_json = os.str();
+        return vh->last_json.c_str();
+    } catch (const std::exception& e) { return set_err(vh, e.what()); }
+}
+
+const char* vernier_merge_shards(
+    void* h,
+    const char* shard_list_semi,
+    const char* whitelist_path,
+    int n_threads,
+    int compute_isoforms
+) {
+    auto* vh = static_cast<VernierHandle*>(h);
+    try {
+        const auto& idx = vh->idx;
+        if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2) {
+            throw std::runtime_error("VERNIER index is not loaded or built");
+        }
+        int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+        if (nt < 1) nt = 1;
+
+        auto shard_paths = split_str(shard_list_semi ? shard_list_semi : "", ';');
+        if (shard_paths.empty()) throw std::runtime_error("vernier merge requires at least one shard file");
+
+        std::unordered_set<std::string> wl;
+        load_whitelist_file(whitelist_path, wl);
+
+        double t0 = omp_get_wtime();
+        MolAccumulator mol_acc, internal_acc, full_iso_acc;
+        const std::string expected_sha = compute_index_sha256(idx);
+        ShardHeaderMeta combined = read_and_merge_vernier_shards(
+            shard_paths, expected_sha,
+            static_cast<uint32_t>(idx.gtf.genes.size()),
+            static_cast<uint32_t>(idx.gtf.transcripts.size()),
+            mol_acc, internal_acc, full_iso_acc
+        );
+        double merge_io_sec = omp_get_wtime() - t0;
+
+        const bool is_ss3 = (combined.flags & SHARD_FLAG_IS_SS3) != 0;
+        const bool want_iso = (compute_isoforms != 0) && ((combined.flags & SHARD_FLAG_COMPUTE_ISOFORMS) != 0);
+        if (compute_isoforms != 0 && ((combined.flags & SHARD_FLAG_COMPUTE_ISOFORMS) == 0)) {
+            throw std::runtime_error("Requested --isoforms during vernier merge, but input shards were mapped without isoform transcript equivalence classes");
+        }
+
+        if (is_ss3) {
+            QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false);
+            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false);
+            QuantResult qr_f;
+            if (want_iso) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true);
+            merge_ss3_quant_results(qr_u, qr_i, want_iso ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
+            vh->last_qr = std::move(qr_u);
+        } else {
+            vh->last_qr = run_native_quantification(
+                mol_acc,
+                static_cast<uint32_t>(idx.gtf.genes.size()),
+                static_cast<uint32_t>(idx.gtf.transcripts.size()),
+                true, wl.empty() ? nullptr : &wl, true, nt, want_iso
+            );
+        }
+        vh->last_obs_blob.clear();
+        for (const auto& s : vh->last_qr.obs_names) { vh->last_obs_blob += s; vh->last_obs_blob.push_back('\n'); }
+
+        std::ostringstream os;
+        os << "{\"n_shards\":" << shard_paths.size()
+           << ",\"index_sha256\":\"" << combined.index_sha256 << "\""
+           << ",\"layout_json\":\"" << json_escape(combined.layout_json.empty() ? std::string("{}") : combined.layout_json) << "\""
+           << ",\"total_reads\":" << combined.total_reads << ",\"mapped_reads\":" << combined.mapped_reads
+           << ",\"gene_assigned\":" << combined.gene_assigned << ",\"n_spliced\":" << combined.n_spliced
+           << ",\"n_unspliced\":" << combined.n_unspliced << ",\"n_ambiguous\":" << combined.n_ambig
+           << ",\"inferred_strand\":" << combined.inferred_strand
+           << ",\"merge_io_sec\":" << merge_io_sec << ",\"quant_sec\":" << vh->last_qr.quant_sec
+           << ",\"umi_m_eff\":" << vh->last_qr.umi_m_eff << ",\"n_oversaturated_entries\":" << vh->last_qr.n_oversaturated_entries
+           << ",\"used_disk_spill\":" << (vh->last_qr.used_disk_spill ? "true" : "false")
+           << ",\"n_umi_reads\":" << combined.n_umi_reads << ",\"n_internal_reads\":" << combined.n_internal_reads << "}";
+        vh->last_json = os.str();
+        return vh->last_json.c_str();
+    } catch (const std::exception& e) { return set_err(vh, e.what()); }
 }
 
 } // extern "C"
