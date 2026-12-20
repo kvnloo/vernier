@@ -12,11 +12,17 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
 ## Known issues (0.5.1)
 
+- **Barcode truncation on a 10x Multiome GEX run (still persists despite the v0.5.0 fix note):** On `SRR16976508` (28×90 10x Multiome GEX, GSM5695148), v0.5.1 drops the first 7 bases of the barcode (`[7, 16]`, 9 bp), matching 0 of 15,625 exact STARsolo ARC-whitelist nuclei and collapsing them roughly 10-fold into 1,550 9-base barcodes (all 1,533 unique suffixes matched).
+- **Silent fallback to unstranded mode on two high-intronic 10x libraries:** On PBMC 10k v3.1 and Multiome 3k GEX, v0.5.1 infers unstranded (`0`) instead of forward (`1`), coinciding with higher median per-cell UMI ratios against STARsolo (1.42× and 1.67× vs. 1.17× to 1.26× on forward-called runs).
+- **Reference-order dependence:** Reversing chromosome order (`chr22` before `chr21`) on a two-chromosome reference fed 1 million whole-transcriptome reads shifts called cells (4,083 vs. 4,073), all-barcode Jaccard (0.916), and called pseudobulk log1p Pearson (0.855, max entry diff 6.0).
+- **Other blind-chemistry failures on unseen data:** Drop-seq (`SRR7706277`) includes detected trailing dead-N cycles (20–31) in the UMI span (`[12, 32]`), yielding 0 cells; CEL-Seq2 and SORT-seq abort cleanly with exit code 3 (trailing dead-N cycles 14–31); ONT 10x cDNA (`SRR14739216`) exits with an uncaught error (code 1); PacBio Revio MAS-Seq 10x (`SRR33666354`) falls back to 1 pseudobulk cell (9.39% gene-assigned).
+- **Wrong-species cross-mapping:** Maps 2.07× to 3.21× more cross-species EM UMIs between mouse and human than STARsolo EM (231,720 vs. 72,143 mouse-on-human, 50.3% read mapping rate; 201,241 vs. 97,237 human-on-mouse, 42.9% read mapping rate).
+- **Cell caller false positives on structureless / depth-gradient data (all droplets remain in the unfiltered matrix):** On a smooth depth gradient with identical gene profiles, v0.5.1 calls 4,849 of 4,996 droplets (97.1%) vs. STARsolo 2,959 of 4,991 (59.3%), and calls 489 of 500, 2,000 of 2,000, and 6,000 of 6,000 on constant-density Poisson nulls (plus 22,135 of 50,000 on its own compiled Poisson null). Where count-based callers share the same limit (shuffled real-depth Poisson: 212 of 4,356 vs. STARsolo EM 204 of 4,322; ambient-only barnyard droplets: 72,640 vs. STARsolo EM 93,659), both behave similarly. A replacement cell caller is planned for v0.6.0, and a surgical v0.5.2 patch is in progress for the mapping-level and barcode-layout faults above.
 - **Reverse-complement asymmetry & directional chemistries:** 10x 3'/5' chemistries are directional by design. On a mirrored reverse-complement reference and GTF (GRCh38 chr22, 7,387 PBMC reads), 116 of 5,881 (1.97%) nonzero cell-gene entries differ (max count diff 1.15, driven by paralog tie-swaps); in unstranded mode comparing R2 vs. RC(R2), 11 of 6,866 (0.16%) differ (max diff 1.0).
 
 ## Why VERNIER?
 
-- **No chemistry flags.** VERNIER infers barcode and UMI positions, read orientation, stagger, split-pool linkers, and long-read adapters straight from raw FASTQs. It recovers 15/15 layouts exactly across 11 synthetic and 4 real chemistries.
+- **No chemistry flags.** VERNIER infers barcode and UMI positions, read orientation, stagger, split-pool linkers, and long-read adapters straight from raw FASTQs. It recovers 15/15 layouts exactly across 11 synthetic and 4 real internal chemistries (on the independent 13-dataset unseen real-data suite below, blind detection succeeded on 7 of 13; see Known issues).
 - **One splice-aware engine for short and long reads (50 bp to 15 kb).** Pseudoaligners drop splice junctions and long reads; `STARsolo` needs 33.6–35.0 GB RAM; `minimap2` needs 16–19 GB and misses short spliced overhangs.
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 39.9 s into 2.96 GB on disk, with 5.0× lower RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
@@ -34,7 +40,7 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
 - **Native `.sra` reading (`libncbi-vdb`):** `vernier probe` and `vernier map` read local `.sra` archives in-process via optional `dlopen`, eliminating `fasterq-dump` temp disk (0 GB vs 22 GB, 115.3 s vs 197.4 s on 34.76M spots, 0.0 max diff). FASTQ inputs keep zero external dependencies.
 - **Sharded cluster mapping:** Split `.sra` runs across `--spot-range START:END` workers with `--layout-from probe.json` and `--emit-shards`, then run global UMI dedup, EM, and cell calling once in `vernier merge` (0.0 max diff on 4-way and 16-way shuffled merges of a 3.95 GB, 91.14M-spot `.sra`).
-- **Bug fix — automatic barcode detection (`v0.2.0`–`v0.4.5`):** Fixed a bug where contiguous 8-base cross-fitting could start the cell barcode at base 8 (dropping the first 7 bases) on some 28–29-base R1 10x 3' v3 runs, or invert the two barcode blocks on some 34-base R1 runs. Check past runs via `vernier probe --json` (`inferred_layout.cb_spans` / `cb_len`; standard 10x 3' v3 is `[[0, 16]]` / 16) and re-map any affected run with `v0.5.0`.
+- **Bug fix — automatic barcode detection (`v0.2.0`–`v0.4.5`):** Fixed a bug where contiguous 8-base cross-fitting could start the cell barcode at base 8 (dropping the first 7 bases) on some 28–29-base R1 10x 3' v3 runs, or invert the two barcode blocks on some 34-base R1 runs. Check past runs via `vernier probe --json` (`inferred_layout.cb_spans` / `cb_len`; standard 10x 3' v3 is `[[0, 16]]` / 16) and re-map any affected run with `v0.5.0` (note: this 9-bp truncation still persists in v0.5.0 and v0.5.1 on some 28×90 10x Multiome GEX runs such as `SRR16976508`; see Known issues above).
 
 ## What's new in v0.4.3
 
@@ -114,6 +120,14 @@ vernier merge --index grch38.vidx -o counts.h5ad --threads 32 s0.vsh s1.vsh
 ```
 
 ## Benchmarks
+
+### Independent Open Benchmark (v0.5.1, 13 Unseen Real Datasets)
+
+On 13 unseen real-data open benchmarks (containing 2 Multiome GEX libraries and no 5' library; measured on `vernier-sc==0.5.1`), blind chemistry detection succeeded on **7 of 13** datasets (all standard 10x 3' v2/v3/v3.1, barnyard, and 1 of 2 Multiome GEX) and failed on **6 of 13** (listed in Known issues above):
+
+- **Memory & accuracy on the 7 succeeding datasets:** Peak RAM is **4.5× to 8.2× lower** than STARsolo 2.7.11b (3.66 to 9.10 GB vs. 27.57 to 57.51 GB; **7 of 7 wins**). Barcode Jaccard is 89.9% to 98.5% (96.8% to 100.0% recall), per-cell UMI Pearson is 0.988 to 0.999, float64 layer conservation holds within float32 storage ULP (1.34e-5 to 9.77e-4), and barnyard singlet purity is 99.59% vs. 99.45% (collision rate 0.099% [1 of 1,013] vs. 0.482% [5 of 1,038]). All-gene pseudobulk log1p Pearson vs. STARsolo GeneFull is 0.833 to 0.885 (0.897 to 0.960 on STAR-expressed genes).
+- **Speed vs. STARsolo (6 cleanly measured succeeding runs, 16 threads):** **3 wins, 1 tie, 2 losses** — faster on barnyard (316 s vs. 404 s) and Soneson pancreas (186–187 s vs. 197–208 s); tied on PBMC 10k v3.1 (2,263 s vs. 2,318 s); slower on CellBench 10x v2 (164 s vs. 152 s) and Multiome 3k GEX (1,010 s vs. 729 s). PBMC 5k v3 took 2,418 s while STARsolo finished GeneFull+Gene in 1,193 s before Velocyto interruption (excluded from W/T/L). Note `simpleaf`/`piscem` is roughly 4× to 5× faster (35–537 s) when splicing and long reads are not needed.
+- **Determinism:** Paired read-order shuffle, R1/R2 swap, 5-repeat determinism, and disk-spill parity are bit-exact (max abs diff 0.0).
 
 All numbers are in [`benchmarks/numbers.json`](benchmarks/numbers.json). Peak memory is measured in clean subprocesses on the same 32-thread machine. VERNIER's PBMC time covers index load, chemistry detection, alignment, and quantification through `AnnData`; other tools are timed end-to-end on the command line.
 
