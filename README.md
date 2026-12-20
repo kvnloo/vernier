@@ -10,6 +10,10 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
 *Explainer film (4:30, 1080p60) — recorded on v0.4.0 (prior to the 2.9–3.8× CPU speedup and unique 1-edit whitelist matching in v0.4.1–v0.4.2). Full 1080p60 master MP4 is attached to the [v0.4.2 release](https://github.com/openevidence/vernier/releases/tag/v0.4.2).*
 
+## Known issues (0.5.1)
+
+- **Reverse-complement asymmetry & directional chemistries:** 10x 3'/5' chemistries are directional by design. On a mirrored reverse-complement reference and GTF (GRCh38 chr22, 7,387 PBMC reads), 116 of 5,881 (1.97%) nonzero cell-gene entries differ (max count diff 1.15, driven by paralog tie-swaps); in unstranded mode comparing R2 vs. RC(R2), 11 of 6,866 (0.16%) differ (max diff 1.0).
+
 ## Why VERNIER?
 
 - **No chemistry flags.** VERNIER infers barcode and UMI positions, read orientation, stagger, split-pool linkers, and long-read adapters straight from raw FASTQs. It recovers 15/15 layouts exactly across 11 synthetic and 4 real chemistries.
