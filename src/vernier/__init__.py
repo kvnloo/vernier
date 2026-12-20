@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import importlib
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 _LAZY_EXPORTS = {
     "ChemistrySpec": (".chemistry", "ChemistrySpec"),
+    "UnresolvedChemistryError": (".chemistry", "UnresolvedChemistryError"),
     "infer_chemistry": (".chemistry", "infer_chemistry"),
     "export_seqspec": (".seqspec_io", "export_seqspec"),
     "load_seqspec": (".seqspec_io", "load_seqspec"),
@@ -28,6 +29,7 @@ __all__ = [
     "probe",
     "NativeIndex",
     "ChemistrySpec",
+    "UnresolvedChemistryError",
     "infer_chemistry",
     "load_seqspec",
     "export_seqspec",

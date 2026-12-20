@@ -15,6 +15,85 @@ from typing import Sequence
 import numpy as np
 
 
+
+TSO_CORE_SEQ = "AGTGGTATCAACGCAGAGTAC"
+
+
+class UnresolvedChemistryError(ValueError):
+    """Structured error raised when blind chemistry detection cannot resolve a valid barcode layout."""
+
+    def __init__(self, message: str, *, status: str = "unresolved_chemistry", exit_code: int = 3, diagnostics: dict | None = None):
+        super().__init__(message)
+        self.status = status
+        self.exit_code = int(exit_code)
+        self.diagnostics = diagnostics or {}
+
+
+def detect_tso_concatemer(seqs: Sequence[str], max_check: int = 2000) -> dict[str, float | int | str]:
+    """Detect template-switching oligo (TSO) concatemer artifacts (>=2 copies of TSO core in a read)."""
+    n_chk = min(len(seqs), max_check)
+    if n_chk == 0:
+        return {"core_seq": TSO_CORE_SEQ, "reads_checked": 0, "core_fraction": 0.0, "concatemer_2plus_fraction": 0.0}
+    n_core = 0
+    n_conc = 0
+    rc_core = "GTACTCTGCGTTGATACCACT"
+    for s in seqs[:n_chk]:
+        su = s.upper()
+        c = su.count(TSO_CORE_SEQ) + su.count(rc_core)
+        if c >= 1:
+            n_core += 1
+        if c >= 2:
+            n_conc += 1
+    return {
+        "core_seq": TSO_CORE_SEQ,
+        "reads_checked": int(n_chk),
+        "core_fraction": round(n_core / n_chk, 4),
+        "concatemer_2plus_fraction": round(n_conc / n_chk, 4),
+    }
+
+
+def _find_oligo_dt_tail(seqs: Sequence[str], L: int, min_run: int = 12) -> int | None:
+    """Return 5' start position of a >=min_run bp oligo-dT (poly-T or poly-A) primer tail in untrimmed reads."""
+    if L < max(60, min_run + 4) or not seqs:
+        return None
+    sample = seqs[: min(len(seqs), 2000)]
+    run_t = 0
+    run_a = 0
+    start_t = 0
+    start_a = 0
+    for pos in range(L):
+        nt = na = nv = 0
+        for s in sample:
+            if len(s) > pos:
+                b = s[pos].upper()
+                if b == "T":
+                    nt += 1; nv += 1
+                elif b == "A":
+                    na += 1; nv += 1
+                elif b in ("C", "G"):
+                    nv += 1
+        if nv == 0:
+            run_t = run_a = 0
+            continue
+        if nt / nv >= 0.85:
+            if run_t == 0:
+                start_t = pos
+            run_t += 1
+            if run_t >= min_run:
+                return start_t
+        else:
+            run_t = 0
+        if na / nv >= 0.85:
+            if run_a == 0:
+                start_a = pos
+            run_a += 1
+            if run_a >= min_run:
+                return start_a
+        else:
+            run_a = 0
+    return None
+
+
 @dataclass
 class ChemistrySpec:
     mode: str
@@ -463,77 +542,113 @@ def _cross_locus_agreement(
     if not best_profiles:
         res0 = np.full(L, 0.25)
         return (res0, 0) if return_stats else res0
-    best_profiles.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    _, best_npairs, best_start, best_agree, best_vc = best_profiles[0]
+    def _cross_fit_profile(
+        seed_start: int, seed_agree: np.ndarray, seed_vc: np.ndarray, seed_npairs: int
+    ) -> tuple[np.ndarray, int]:
+        # Cross-fit seed W1 via disjoint W2 and interleaved even/odd halves so every position is
+        # evaluated strictly out-of-sample (zero self-conditioned 1.000 leakage and zero 8-mer sub-block bias).
+        w1_pos = list(range(seed_start, seed_start + anchor_win))
+        w1_set = set(w1_pos)
+        out_sig = []
+        for p in var_pos:
+            if p not in w1_set and seed_vc[p] >= 20.0:
+                se = float(np.sqrt(max(1e-6, p2[p] * (1.0 - p2[p])) / seed_vc[p]))
+                if (seed_agree[p] - p2[p]) / se > 4.0:
+                    out_sig.append(p)
 
-    # Collect variable positions outside seed W1 with significant excess agreement over marginal p2 (binomial z > 4.0).
-    # First cross-fit via W2 (strictly outside W1, eliminating any self-conditioned UMI leakage inside W1), then
-    # cross-fit the resulting verified positions via disjoint interleaved even/odd halves (breaking contiguous
-    # sub-block collisions such as 9-bp correlated 10x v3 suffixes without any window-size tuning).
-    w1_pos = list(range(best_start, best_start + anchor_win))
-    w1_set = set(w1_pos)
-    out_sig = []
-    for p in var_pos:
-        if p not in w1_set and best_vc[p] >= 20.0:
-            se = float(np.sqrt(max(1e-6, p2[p] * (1.0 - p2[p])) / best_vc[p]))
-            if (best_agree[p] - p2[p]) / se > 4.0:
-                out_sig.append(p)
-
-    if len(out_sig) >= anchor_win:
-        w2_pos = sorted(sorted(out_sig, key=lambda p: (best_agree[p], -p), reverse=True)[:anchor_win])
-        res2 = _agree_given(w2_pos)
-        if res2 is not None:
-            ag2, vc2, np2 = res2
-            w2_set = set(w2_pos)
-            sig2 = []
-            for p in var_pos:
-                if p in w2_set:
-                    sig2.append(p)
-                elif vc2[p] >= 20.0:
-                    se2 = float(np.sqrt(max(1e-6, p2[p] * (1.0 - p2[p])) / vc2[p]))
-                    if (ag2[p] - p2[p]) / se2 > 4.0:
+        out_agree = seed_agree.copy()
+        out_npairs = seed_npairs
+        if len(out_sig) >= anchor_win:
+            w2_pos = sorted(sorted(out_sig, key=lambda p: (seed_agree[p], -p), reverse=True)[:anchor_win])
+            res2 = _agree_given(w2_pos)
+            if res2 is not None:
+                ag2, vc2, np2 = res2
+                w2_set = set(w2_pos)
+                sig2 = []
+                for p in var_pos:
+                    if p in w2_set:
                         sig2.append(p)
-            top_sig = (
-                sorted(sorted(sig2, key=lambda p: (ag2[p], -p), reverse=True)[: 2 * anchor_win])
-                if len(sig2) >= 2 * anchor_win
-                else sorted(w1_pos + w2_pos)
-            )
-            s_even = top_sig[0::2]
-            s_odd = top_sig[1::2]
-            res_e = _agree_given(s_even)
-            res_o = _agree_given(s_odd)
-            if res_e is not None and res_o is not None:
-                ag_e, _, npe = res_e
-                ag_o, _, npo = res_o
-                out_ag = 0.5 * (ag_e + ag_o)
-                for p in s_even:
-                    out_ag[p] = ag_o[p]
-                for p in s_odd:
-                    out_ag[p] = ag_e[p]
-                return (out_ag, int(max(npe, npo))) if return_stats else out_ag
-            prev_w1 = best_agree
-            best_agree = ag2.copy()
-            for p in w2_pos:
-                best_agree[p] = prev_w1[p]
-            best_npairs = np2
+                    elif vc2[p] >= 20.0:
+                        se2 = float(np.sqrt(max(1e-6, p2[p] * (1.0 - p2[p])) / vc2[p]))
+                        if (ag2[p] - p2[p]) / se2 > 4.0:
+                            sig2.append(p)
+                top_sig = (
+                    sorted(sorted(sig2, key=lambda p: (ag2[p], -p), reverse=True)[: 2 * anchor_win])
+                    if len(sig2) >= 2 * anchor_win
+                    else sorted(w1_pos + w2_pos)
+                )
+                s_even = top_sig[0::2]
+                s_odd = top_sig[1::2]
+                res_e = _agree_given(s_even)
+                res_o = _agree_given(s_odd)
+                if res_e is not None and res_o is not None:
+                    ag_e, _, npe = res_e
+                    ag_o, _, npo = res_o
+                    out_ag = 0.5 * (ag_e + ag_o)
+                    for p in s_even:
+                        out_ag[p] = ag_o[p]
+                    for p in s_odd:
+                        out_ag[p] = ag_e[p]
+                    return out_ag, int(max(npe, npo))
+                out_agree = ag2.copy()
+                for p in w2_pos:
+                    out_agree[p] = p2[p]
+                out_npairs = np2
+            else:
+                for p in w1_pos:
+                    out_agree[p] = p2[p]
+        elif len(out_sig) >= 4:
+            mid = len(w1_pos) // 2
+            left_h, right_h = w1_pos[:mid], w1_pos[mid:]
+            res_l = _agree_given(out_sig + right_h) if (len(out_sig) + len(right_h)) >= 6 else None
+            res_r = _agree_given(out_sig + left_h) if (len(out_sig) + len(left_h)) >= 6 else None
+            if res_l is not None:
+                for p in left_h:
+                    out_agree[p] = res_l[0][p]
+            else:
+                for p in left_h:
+                    out_agree[p] = p2[p]
+            if res_r is not None:
+                for p in right_h:
+                    out_agree[p] = res_r[0][p]
+            else:
+                for p in right_h:
+                    out_agree[p] = p2[p]
         else:
             for p in w1_pos:
-                best_agree[p] = p2[p]
-    elif len(out_sig) >= 4:
-        mid = len(w1_pos) // 2
-        left_h, right_h = w1_pos[:mid], w1_pos[mid:]
-        res_l = _agree_given(out_sig + right_h)
-        res_r = _agree_given(out_sig + left_h)
-        for p in left_h:
-            best_agree[p] = res_l[0][p] if res_l is not None else p2[p]
-        for p in right_h:
-            best_agree[p] = res_r[0][p] if res_r is not None else p2[p]
-    else:
-        # No out-of-sample cross-fit was possible (<4 significant positions outside W1):
-        # never leak self-conditioned 1.000 agreement inside W1.
-        for p in w1_pos:
-            best_agree[p] = p2[p]
-    return (best_agree, int(best_npairs)) if return_stats else best_agree
+                out_agree[p] = p2[p]
+        return out_agree, int(out_npairs)
+
+    best_profiles.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
+    # Evaluate each disjoint coupled cluster after unbiased cross-fitting (e.g., an untrimmed 10x 5' read
+    # contains two disjoint coupled clusters: the true 16-bp cell barcode AND 5'-TSS cDNA read-through;
+    # comparing unbiased top-(2*anchor_win) kappa^2 selects the sharper true cell-barcode cluster at every
+    # read length without any length cutoff or primer heuristic).
+    covered: set[int] = set()
+    win_score = -1.0
+    win_agree = None
+    win_npairs = 0
+    for _, np_s, st_s, ag_s, vc_s in best_profiles:
+        w1 = range(st_s, st_s + anchor_win)
+        if any(p in covered for p in w1):
+            continue
+        cf_ag, cf_np = _cross_fit_profile(st_s, ag_s, vc_s, np_s)
+        covered.update(w1)
+        for p in var_pos:
+            if cf_ag[p] > 0.50:
+                covered.add(p)
+        k2_cf = sorted(
+            ((max(0.0, cf_ag[p] - p2[p]) / (1.0 - p2[p])) ** 2 for p in var_pos if p2[p] < 1.0),
+            reverse=True,
+        )
+        sc_cf = float(sum(k2_cf[: 2 * anchor_win]))
+        if win_agree is None or (sc_cf, cf_np) > (win_score, win_npairs):
+            win_score = sc_cf
+            win_agree = cf_ag
+            win_npairs = cf_np
+    assert win_agree is not None
+    return (win_agree, int(win_npairs)) if return_stats else win_agree
 
 def _detect_5p_umi_tag(seqs: Sequence[str]) -> tuple[str, int, str] | None:
     """Blindly detect a dual-read-class 5' UMI-tag architecture (e.g. Smart-seq3 / Smart-seq3xpress):
@@ -893,6 +1008,9 @@ def infer_chemistry_from_streams(
                     )
             for cand_s in (0, 1):
                 Lf = min(med_lens[cand_s], 90)
+                dt_cut = _find_oligo_dt_tail(streams[cand_s], Lf)
+                if dt_cut is not None:
+                    Lf = dt_cut
                 if Lf >= 36 and streams[cand_s]:
                     Hf, _ = _pos_entropy_and_cov(streams[cand_s], Lf)
                     low_pos = [p for p in range(8, Lf) if Hf[p] < 0.80]
@@ -919,6 +1037,9 @@ def infer_chemistry_from_streams(
         st_cb = streams[cb_idx]
         st_cdna = streams[cdna_idx]
         L_check = min(med_lens[cb_idx], max_len)
+        dt_cut = _find_oligo_dt_tail(st_cb, L_check)
+        if dt_cut is not None:
+            L_check = dt_cut
         if L_check < 6 or not st_cb:
             return None
         H_chk, _ = _pos_entropy_and_cov(st_cb, L_check)
@@ -934,9 +1055,15 @@ def infer_chemistry_from_streams(
                     break
         L = L_check
 
-        # Check staggered conserved linker (inDrop phasing stagger: std(pos) in 0.5..5.0!)
-        motifs = _detect_conserved_motifs(st_cb, k=10, min_frac=0.50)
-        staggered = [m for m in motifs if 0.5 <= m[3] <= 5.0 and len(set(m[0])) >= 3]
+        # Check staggered conserved linker (inDrop phasing stagger: IQR >= 1.0 & std in 0.5..5.0 within [0..L)!)
+        st_cb_trunc = [s[:L] for s in st_cb]
+        motifs = _detect_conserved_motifs(st_cb_trunc, k=10, min_frac=0.50)
+        staggered = []
+        for m in motifs:
+            if 0.5 <= m[3] <= 5.0 and len(set(m[0])) >= 3:
+                ps = [s.find(m[0]) for s in st_cb_trunc[:2000] if m[0] in s]
+                if len(ps) >= 20 and float(np.percentile(ps, 75) - np.percentile(ps, 25)) >= 1.0:
+                    staggered.append(m)
         if staggered:
             anc = staggered[0][0]
             left_rev, right_fwd, cdna_al = [], [], []
@@ -965,7 +1092,7 @@ def infer_chemistry_from_streams(
             var_seqs, var_cdnas = [], []
             for lr_s, rf_s, c in zip(left_rev, right_fwd, cdna_al):
                 if len(lr_s) >= l_end + l_var_len and len(rf_s) >= r_end + 8:
-                    var_seqs.append(lr_s[l_end : l_end + l_var_len][::-1] + rf_s[r_end:])
+                    var_seqs.append(lr_s[l_end : l_end + l_var_len][::-1] + rf_s[r_end : Lr])
                     var_cdnas.append(c)
             if len(var_seqs) < 20:
                 c_seqs, c_cdnas, Lv = [], [], 0
@@ -1092,7 +1219,35 @@ def infer_chemistry_from_streams(
         ):
             return spec_alt
 
-    raise ValueError(
+    dt_cb = _find_oligo_dt_tail(streams[cb_stream], min(med_lens[cb_stream], 90))
+    if dt_cb is not None:
+        H_pre, _ = _pos_entropy_and_cov(streams[cb_stream], dt_cb)
+        if sum(1 for h in H_pre if h >= 1.2) < 10:
+            return ChemistrySpec(
+                mode="paired_no_cb",
+                cb_stream=None,
+                cdna_stream="paired",
+                cb_spans=[],
+                umi_span=None,
+                cb_len=0,
+                umi_len=0,
+                pilot_reads=len(streams[0]),
+                map_rates=map_rates,
+            )
+    bio_idx_err = 1 if med_lens[1] >= med_lens[0] else 0
+    tso_diag = detect_tso_concatemer(streams[bio_idx_err])
+    if float(tso_diag["concatemer_2plus_fraction"]) >= 0.50:
+        raise UnresolvedChemistryError(
+            f"VERNIER detected a TSO concatemer artifact ({tso_diag['concatemer_2plus_fraction']*100:.1f}% of reads "
+            "contain >=2 TSO copies; cb_len=0).",
+            status="tso_concatemer_artifact",
+            exit_code=3,
+            diagnostics={"tso_diagnostics": tso_diag},
+        )
+    raise UnresolvedChemistryError(
         "VERNIER blind chemistry detection could not identify a cell barcode span in the technical read "
-        "(cb_len=0). Provide a declarative --seqspec YAML file or an explicit ChemistrySpec."
+        "(cb_len=0). Provide a declarative --seqspec YAML file or an explicit ChemistrySpec.",
+        status="unresolved_chemistry",
+        exit_code=3,
+        diagnostics={"tso_diagnostics": tso_diag},
     )

@@ -589,6 +589,9 @@ static inline void chain_dp_comp_avx2(
     double* dp, int32_t* parent
 ) {
     constexpr size_t max_look = 128ULL;
+    thread_local std::vector<double> pmax_dp;
+    if (pmax_dp.size() < ce) pmax_dp.resize(ce);
+    double cur_pmax = -1e18;
     for (size_t i = cs; i < ce; ++i) {
         const uint64_t r_i = r_a[i];
         const uint32_t q_i = q_a[i];
@@ -601,6 +604,7 @@ static inline void chain_dp_comp_avx2(
         int32_t best_p = -1;
         size_t look = 0;
         for (int64_t j = int64_t(i) - 1; j >= int64_t(cs) && look < max_look; --j) {
+            if (pmax_dp[j] <= thresh) break;
             const uint64_t r_j = r_a[j];
             if (r_j < min_r) break;
             const uint32_t q_j = q_a[j];
@@ -631,6 +635,8 @@ static inline void chain_dp_comp_avx2(
             if (cand > best) { best = cand; thresh = best - max_gain; best_p = static_cast<int32_t>(j); }
         }
         dp[i] = best; parent[i] = best_p;
+        if (best > cur_pmax) cur_pmax = best;
+        pmax_dp[i] = cur_pmax;
     }
 }
 #endif
@@ -1639,6 +1645,8 @@ struct AlignmentResult {
     uint32_t chrom_idx = 0;
     uint64_t ref_start = 0;
     uint64_t ref_end = 0;
+    uint32_t lead_soft_clip = 0;
+    uint32_t trail_soft_clip = 0;
     double score = -1e9;
     double second_score = -1e9;
     double pep = 1.0;
@@ -2989,7 +2997,7 @@ static inline double chain_anchors_arena(
         self_arr[i] = si;
         if (si > best_single) best_single = si;
     }
-    const double eff_min_keep = (max_chains == 1)
+    double eff_min_keep = (max_chains == 1)
         ? std::max(min_keep_score, best_single - 1e-9)
         : std::max(min_keep_score, best_single * 0.80 - 1e-9);
 
@@ -3052,6 +3060,10 @@ static inline double chain_anchors_arena(
                 double best = dp[i];
                 if (best > max_dp) { max_dp = best; best_dp_i = i; }
                 if (max_chains > 1 && best >= eff_min_keep) order.push_back(static_cast<uint32_t>(i));
+            }
+            if (max_dp > 0.0) {
+                double tight = (max_chains == 1) ? (max_dp - 1e-9) : (max_dp * 0.80 - 1e-9);
+                if (tight > eff_min_keep) eff_min_keep = tight;
             }
             cs = ce;
             continue;
@@ -3611,7 +3623,9 @@ static inline AlignmentResult refine_chain_splice(
     const ScoringModel& sm,
     int8_t protocol_strand = 0,
     bool allow_denovo_scan = true,
-    uint32_t min_anchored_exon = 18U
+    uint32_t min_anchored_exon = 18U,
+    double min_target_sc = -1e18,
+    bool need_cigar = true
 ) {
     AlignmentResult res;
     res.is_rc = is_rc;
@@ -3648,14 +3662,18 @@ static inline AlignmentResult refine_chain_splice(
     // Fast path: single block covering entire query cleanly (skips all rescue/snap/prune loops, bit-identical!)
     if (blocks.size() == 1 && blocks[0].q0 == 0 && blocks[0].q1 == qlen && blocks[0].r1 > blocks[0].r0) {
         const auto& b = blocks[0];
-        res.score = align_exon_block(q, 0, qlen, genome, b.r0, b.r1, sm, res.cigar);
+        res.score = need_cigar
+            ? align_exon_block(q, 0, qlen, genome, b.r0, b.r1, sm, res.cigar)
+            : align_exon_block_score(q, 0, qlen, genome, b.r0, b.r1, sm);
+        res.lead_soft_clip = 0;
+        res.trail_soft_clip = 0;
         res.ref_blocks.push_back({b.r0, b.r1});
         res.mapped = true;
         res.chrom_idx = chain_cid;
         res.ref_start = b.r0 - c_lo;
         res.ref_end = b.r1 - c_lo;
         res.splice_strand = 0;
-        if (res.score >= std::log2(std::max<double>(16.0, double(genome.total_len)))) {
+        if (res.score >= min_target_sc && res.score >= std::log2(std::max<double>(16.0, double(genome.total_len)))) {
             thread_local std::vector<uint8_t> g_st_tmp;
             gtf.annotate_alignment(res.ref_blocks, is_rc, protocol_strand, res.gene_hits, res.splice_status, res.tx_hits, &g_st_tmp);
             res.gene_splice_mask.resize(res.gene_hits.size());
@@ -4435,12 +4453,14 @@ static inline AlignmentResult refine_chain_splice(
     blocks.swap(clean_blocks);
 
     auto push_cig = [&](int len, char op) {
-        if (len <= 0) return;
+        if (!need_cigar || len <= 0) return;
         if (!res.cigar.empty() && res.cigar.back().second == op) res.cigar.back().first += len;
         else res.cigar.push_back({len, op});
     };
 
     double total_score = 0.0;
+    res.lead_soft_clip = blocks.front().q0;
+    res.trail_soft_clip = (blocks.back().q1 < qlen) ? (qlen - blocks.back().q1) : 0U;
     push_cig(int(blocks.front().q0), 'S');
     uint64_t loc_s = 0;
     uint32_t cid = genome.global_to_chrom(blocks.front().r0, loc_s);
@@ -4449,7 +4469,9 @@ static inline AlignmentResult refine_chain_splice(
 
     for (size_t bi = 0; bi < blocks.size(); ++bi) {
         const auto& b = blocks[bi];
-        total_score += align_exon_block(q, b.q0, b.q1, genome, b.r0, b.r1, sm, res.cigar);
+        total_score += need_cigar
+            ? align_exon_block(q, b.q0, b.q1, genome, b.r0, b.r1, sm, res.cigar)
+            : align_exon_block_score(q, b.q0, b.q1, genome, b.r0, b.r1, sm);
         res.ref_blocks.push_back({b.r0, b.r1});
         if (bi + 1 < blocks.size()) {
             const auto& bn = blocks[bi + 1];
@@ -4481,7 +4503,7 @@ static inline AlignmentResult refine_chain_splice(
     res.ref_end = (blocks.back().r1 >= chrom_off) ? (blocks.back().r1 - chrom_off) : loc_s;
     res.score = total_score;
     res.splice_strand = (strand_votes > 0) ? 1 : ((strand_votes < 0) ? -1 : 0);
-    if (res.score >= std::log2(std::max<double>(16.0, double(genome.total_len)))) {
+    if (res.score >= min_target_sc && res.score >= std::log2(std::max<double>(16.0, double(genome.total_len)))) {
         thread_local std::vector<uint8_t> g_st_tmp;
         gtf.annotate_alignment(res.ref_blocks, is_rc, protocol_strand, res.gene_hits, res.splice_status, res.tx_hits, &g_st_tmp);
         res.gene_splice_mask.resize(res.gene_hits.size());
@@ -4498,7 +4520,8 @@ static inline AlignmentResult align_read_fast(
     const std::string& seq,
     const VernierIndex& idx,
     const ScoringModel& sm,
-    int8_t protocol_strand = 0
+    int8_t protocol_strand = 0,
+    bool need_cigar = true
 ) {
     AlignmentResult best;
     const uint32_t L = static_cast<uint32_t>(seq.size());
@@ -4537,16 +4560,26 @@ static inline AlignmentResult align_read_fast(
     // Score-window candidate enumeration (keeps all paralogs/parents within reach of leading chain, hardware guard <= 24)
     constexpr int max_try = 24;
     const double ch_window = 0.20 * max_ch_sc;
+    const double mm_win_early = 0.8 * (sm.match - sm.mismatch);
     thread_local std::vector<AlignmentResult> refined;
     refined.clear();
     int tried = 0;
+    double best_ref_sc = -1e18;
     for (const auto& cc : arena.refs) {
         if (tried >= 1 && cc.score < max_ch_sc - ch_window) break;
         if (tried >= max_try) break;
         const std::string& q = (cc.dir == 0) ? seq : rc_seq;
-        auto aln = refine_chain_splice(q, cc.dir == 1, arena.pool.data() + cc.off, cc.len, idx.genome, idx.gtf, sm, protocol_strand, tried < 2, uint32_t(idx.k) + 2U);
+        double target_sc = (tried >= 1 && best_ref_sc > -1e15) ? (best_ref_sc - mm_win_early) : -1e18;
+        auto aln = refine_chain_splice(
+            q, cc.dir == 1, arena.pool.data() + cc.off, cc.len,
+            idx.genome, idx.gtf, sm, protocol_strand, tried < 2,
+            uint32_t(idx.k) + 2U, target_sc, need_cigar
+        );
         tried++;
-        if (aln.mapped) refined.push_back(std::move(aln));
+        if (aln.mapped) {
+            if (aln.score > best_ref_sc) best_ref_sc = aln.score;
+            refined.push_back(std::move(aln));
+        }
     }
     if (refined.empty()) return best;
 

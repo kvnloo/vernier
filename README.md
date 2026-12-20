@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.5.0** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.5.1** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
@@ -17,6 +17,14 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 39.9 s into 2.96 GB on disk, with 5.0× lower RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.5.1
+
+- **Coordinate-sorted `.sra` strided probing:** `vernier probe` and `detect_chemistry` sample 32 evenly spaced blocks across multi-block `.sra` archives, resolving coordinate-sorted 10x Flex libraries (`SRR35596074`, 93.8% 16-bp barcode match to Cell Ranger).
+- **Untrimmed 150×150 oligo-dT guard, stagger-IQR fix & disjoint-cluster cross-fit:** Fixes untrimmed 10x 5'/3' (`ERR13866560`, `SRR27956873`, `SRR31352731`) and STRT-seq (`DRR811656`) layouts with zero regressions vs v0.5.0 on Parse Evercode split-pool reads.
+- **Native TSO concatemer status & structured CLI exit 3:** `vernier probe` emits `tso_diagnostics` and classifies unresolved >= 50% tandem TSO concatemer libraries (`MSK0779`) as `tso_concatemer_artifact` (exit 3); `vernier map` and `detect-chemistry` return JSON + exit 3 instead of tracebacks.
+- **Bit-exact alignment & SAM-on/off parity (`max |diff| = 0.0` vs v0.5.0):** Zero-backtrack scoring when SAM is disabled (with explicit soft-clip extents for MDL null gating), exact prefix-max chaining early-break, dynamic chaining tightening, and paired C-API deduplication.
+- **Known limitation (cell caller unchanged from v0.5.0):** `p_cell` over-calls synthetic no-knee noise nulls (17,477 / 20,000 rising-depth 1-10 UMI dust; 46,842 / 50,000 flat Poisson lambda=6; 22,135 / 50,000 lambda=1.5). Trust the unfiltered barcode-by-gene matrix until v0.6.0's compositional caller ships.
 
 ## What's new in v0.5.0
 
@@ -146,7 +154,7 @@ All numbers are in [`benchmarks/numbers.json`](benchmarks/numbers.json). Peak me
 
 - **Concordance with `STARsolo` (Gene EM, 1,200 shared cells, no flags or whitelist):** per-cell UMI r = 0.99984; pseudobulk log1p r = 0.9610 on all expressed genes (0.9752 on STAR-expressed genes); Spearman 0.9513.
 - **Layer conservation:** max error of S + U + A against X is 1.65e-9.
-- **Meniscus handoff:** all 1,228 called cells plus 90,989 ambient droplets go straight into Meniscus (1.23 s), resolving T, NK, B, plasma, monocyte, dendritic, and platelet populations.
+- **Meniscus handoff:** all 1,230 called cells plus 91,505 ambient droplets go straight into Meniscus (1.23 s), resolving T, NK, B, plasma, monocyte, dendritic, and platelet populations.
 - **Determinism:** bit-exact across 5 vs 12 threads, in-memory vs 32-shard disk spill, and read-order shuffles on 400,000 real PBMC pairs.
 
 <details><summary>Fixed internal constants</summary>
@@ -179,7 +187,7 @@ Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026vernier,
   author  = {Tarashansky, Alexander},
   title   = {VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier},
-  version = {0.5.0},
+  version = {0.5.1},
   year    = {2026},
   url     = {https://github.com/openevidence/vernier}
 }

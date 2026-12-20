@@ -11,6 +11,7 @@ import numpy as np
 
 from ._native_bridge import probe_fastqs_native
 from .chemistry import (
+    detect_tso_concatemer,
     ChemistrySpec,
     _cross_locus_agreement,
     _pos_entropy_and_cov,
@@ -408,7 +409,15 @@ def probe(
             base_out["confidence"] = 0.90 if infer_err is None else 0.75
             base_out["recommended_action"] = "check_smartseq2_per_cell"
         bio_seqs = streams[1] if med1 >= med0 else streams[0]
+        tso_diag_u = detect_tso_concatemer(bio_seqs)
+        if float(tso_diag_u["concatemer_2plus_fraction"]) >= 0.50:
+            base_out["status"] = "tso_concatemer_artifact"
+            base_out["exit_code"] = EXIT_UNSUPPORTED
+            base_out["barcode_mate"] = "ambiguous"
+            base_out["confidence"] = float(tso_diag_u["concatemer_2plus_fraction"])
+            base_out["recommended_action"] = "quarantine_tso_concatemer"
 
+    base_out["tso_diagnostics"] = detect_tso_concatemer(bio_seqs)
     if species_index is not None:
         base_out["species"] = _run_optional_littoral_species(species_index, bio_seqs, threads=threads)
 

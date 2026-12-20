@@ -1260,5 +1260,34 @@
         "mode4": -2.53
       }
     }
+  },
+  "v0_5_1_verified": {
+    "pbmc_2m_32t": {
+      "mapped_reads": 1925472,
+      "gene_assigned": 1701388,
+      "called_cells": 1230,
+      "ambient_droplets": 91505,
+      "total_barcodes": 92735,
+      "est_err_rate": 0.00992,
+      "v050_vs_v051_max_abs_diff": 0.0,
+      "sam_on_vs_off_max_abs_diff": 0.0,
+      "shuffle_max_abs_diff": 0.0,
+      "map_wall_s": 4.3955,
+      "peak_rss_mb": 3386.39
+    },
+    "srr35596074_flex_cellranger_16bp_match_pct": 93.8,
+    "six_public_archives_exact_layouts": 6,
+    "compiled_cpp_null_false_calls": {
+      "grch38_random_5k_mapped": 0,
+      "poisson_1p5_50k": 22135,
+      "poisson_6p0_50k": 46842,
+      "rising_depth_1_10_20k": 17477,
+      "rising_uniform_1_10_20k": 16000
+    },
+    "parse_split_pool_grid_exact": {
+      "base_v050": 31,
+      "head_v051": 44,
+      "total": 74
+    }
   }
 }

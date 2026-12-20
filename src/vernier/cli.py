@@ -99,18 +99,29 @@ def main(argv=None) -> int:
         print(json.dumps(res, indent=2))
         return int(res["exit_code"])
     elif args.cmd == "detect-chemistry":
-        from .chemistry import infer_chemistry
+        from .chemistry import UnresolvedChemistryError, infer_chemistry
         from .pipeline import Vernier
         from .seqspec_io import export_seqspec
         idx = Vernier.load_index(args.index).index if args.index else None
-        spec = infer_chemistry(args.fastqs, native_index=idx)
+        try:
+            spec = infer_chemistry(args.fastqs, native_index=idx)
+        except UnresolvedChemistryError as exc:
+            print(json.dumps({"status": exc.status, "exit_code": exc.exit_code, "error": str(exc), **exc.diagnostics}, indent=2))
+            return int(exc.exit_code)
         if args.export_seqspec:
             export_seqspec(spec, args.fastqs, args.export_seqspec)
         print(json.dumps(spec.to_dict(), indent=2))
     elif args.cmd == "map":
+        from .chemistry import UnresolvedChemistryError
         from .pipeline import Vernier
         if not args.emit_shards and not args.output:
             raise SystemExit("error: -o/--output is required unless --emit-shards is set")
+        if args.emit_shards and args.output:
+            raise SystemExit("error: -o/--output cannot be combined with --emit-shards (use `vernier merge -o ...` on emitted shards)")
+        if args.spot_range is not None and args.max_reads > 0:
+            raise SystemExit("error: --max-reads cannot be combined with --spot-range")
+        if args.seqspec and args.layout_from:
+            raise SystemExit("error: --seqspec cannot be combined with --layout-from")
         spot_rng = None
         if args.spot_range is not None:
             parts = str(args.spot_range).split(":")
@@ -122,11 +133,15 @@ def main(argv=None) -> int:
             spot_rng = (s0, s1)
         fq_arg = _parse_cli_fastqs(args.fastqs, args.r1, args.r2)
         v = Vernier.load_index(args.index, n_threads=args.threads)
-        res = v.map_and_quantify(
-            fq_arg, protocol_strand=args.strand, max_reads=args.max_reads, out_sam=args.sam,
-            seqspec=args.seqspec, export_seqspec_path=args.export_seqspec, compute_isoforms=bool(args.isoforms),
-            spot_range=spot_rng, emit_shards=args.emit_shards, layout_from=args.layout_from,
-        )
+        try:
+            res = v.map_and_quantify(
+                fq_arg, protocol_strand=args.strand, max_reads=args.max_reads, out_sam=args.sam,
+                seqspec=args.seqspec, export_seqspec_path=args.export_seqspec, compute_isoforms=bool(args.isoforms),
+                spot_range=spot_rng, emit_shards=args.emit_shards, layout_from=args.layout_from,
+            )
+        except UnresolvedChemistryError as exc:
+            print(json.dumps({"status": exc.status, "exit_code": exc.exit_code, "error": str(exc), **exc.diagnostics}, indent=2))
+            return int(exc.exit_code)
         if args.emit_shards:
             print(json.dumps(res, indent=2))
             return 0
