@@ -385,3 +385,41 @@ def test_v052_partial_strand_stays_unstranded_while_exonic_calls_stranded(tmp_pa
             f1.write(f"@n{i}\n{cb}{umi}\n+\n{'I'*26}\n"); f2.write(f"@n{i}\n{cdna}\n+\n{'I'*90}\n")
     adb = v.map_and_quantify([str(r1b), str(r2b)], chemistry=chem)
     assert adb.uns["vernier_mapping_stats"]["inferred_strand"] == 1, adb.uns["vernier_mapping_stats"]
+
+
+def test_v052_long_read_gt64_syncmer_pooling_and_opposite_strand_gtf_order(tmp_path: Path):
+    """Verify (1) long reads with >64 syncmers mirror identically even with strand-asymmetric paralogs, and
+    (2) opposite-strand identical-coordinate GTF splice edges are invariant to GTF transcript order."""
+    import random
+    from vernier import Vernier
+
+    rng = random.Random(2026060)
+    # Build a 6 kb chromosome with two opposite-strand transcripts sharing identical intron coords (2200..2800)
+    # plus a 500-bp spliced long read (>80 syncmers!)
+    seq = "".join(rng.choices("ACGT", k=6000))
+    # Force canonical GT-AG on + strand AND CT-AC (RC of GT-AG) check; place identical intron bounds [2200..2800]
+    seq = seq[:2200] + "GT" + seq[2202:2798] + "AG" + seq[2800:]
+    fa = tmp_path / "g.fa"
+    fa.write_text(f">chr1\n{seq}\n")
+    tx_plus = (
+        'chr1\tt\tgene\t1801\t3200\t.\t+\t.\tgene_id "GP";\n'
+        'chr1\tt\texon\t1801\t2200\t.\t+\t.\tgene_id "GP"; transcript_id "TP";\n'
+        'chr1\tt\texon\t2801\t3200\t.\t+\t.\tgene_id "GP"; transcript_id "TP";\n'
+    )
+    tx_minus = (
+        'chr1\tt\tgene\t1801\t3200\t.\t-\t.\tgene_id "GM";\n'
+        'chr1\tt\texon\t1801\t2200\t.\t-\t.\tgene_id "GM"; transcript_id "TM";\n'
+        'chr1\tt\texon\t2801\t3200\t.\t-\t.\tgene_id "GM"; transcript_id "TM";\n'
+    )
+    gtf_a = tmp_path / "a.gtf"; gtf_b = tmp_path / "b.gtf"
+    gtf_a.write_text(tx_plus + tx_minus)
+    gtf_b.write_text(tx_minus + tx_plus)
+    read_s = seq[1850:2200] + seq[2800:3150]  # 700 bp -> >120 syncmers (n0+n1 > 64!)
+    fq = tmp_path / "lr.fq"
+    fq.write_text(f"@r1\n{read_s}\n+\n{'I'*len(read_s)}\n@r2\n{_rc(read_s)}\n+\n{'I'*len(read_s)}\n")
+    va = Vernier.from_reference(fa, gtf_a, n_threads=2)
+    vb = Vernier.from_reference(fa, gtf_b, n_threads=2)
+    ta, tb = tmp_path / "a.tsv", tmp_path / "b.tsv"
+    va.index.align_fastq(str(fq), str(ta), protocol_strand=0, n_threads=2)
+    vb.index.align_fastq(str(fq), str(tb), protocol_strand=0, n_threads=2)
+    assert ta.read_text() == tb.read_text(), "Opposite-strand GTF order changed alignment output!"

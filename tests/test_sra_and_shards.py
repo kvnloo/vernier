@@ -77,7 +77,8 @@ def test_fastq_zero_vdb_dependency_and_missing_vdb_error_message(tmp_path: Path)
     fake_sra.write_bytes(b"NCBI.sra\x88\x19\x03\x05\x01\x00\x00\x00" + b"\x00" * 64)
 
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    if "site-packages" not in str(Path(__import__("vernier").__file__).resolve()):
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     env["VERNIER_VDB_LIB"] = str(tmp_path / "nonexistent_libncbi_vdb.so.3")
 
     # 1. FASTQ probe succeeds even when libncbi-vdb cannot be loaded!

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import importlib
 
-__version__ = "0.5.2"
+__version__ = "0.6.0"
 
 _LAZY_EXPORTS = {
     "ChemistrySpec": (".chemistry", "ChemistrySpec"),

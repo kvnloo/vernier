@@ -7,6 +7,7 @@ using PCR-error-proof Cross-Locus Pairwise Agreement A^neq_W(t) and positional e
 """
 from __future__ import annotations
 
+import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import gzip
@@ -877,7 +878,7 @@ def infer_chemistry_from_streams(
                     pilot_reads=len(st), map_rates=map_rates,
                 )
             return ChemistrySpec(mode="single_end_no_cb", cdna_stream=0, pilot_reads=len(st), map_rates=map_rates)
-        rc_tbl = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+        rc_tbl = str.maketrans("ACGTUNacgtun", "TGCAANtgcaan")
         # Scan both orientations so 50/50 mixed-orientation ONT/PacBio adapters always clear min_frac!
         st_both = list(st[:1000]) + [s.translate(rc_tbl)[::-1] for s in st[:1000]]
         motifs = _detect_conserved_motifs(st_both, k=10, min_frac=0.18)
@@ -1018,12 +1019,13 @@ def infer_chemistry_from_streams(
         # Leave-top-1-prefix-out structural invariance (zero new thresholds):
         # a single conserved 5' Smart-seq3 tag disappears when the single most common 8-bp 5' prefix
         # is removed, whereas a genuine multi-cell droplet barcode retains its 5' CB + separator/UMI drop.
-        p5_counts = Counter(s[:8] for s in st_a if len(s) >= 8 and "N" not in s[:8])
+        k_p5 = max(1, min(Lc, int(math.ceil(math.log(max(4, len(st_a)), 4)))))
+        p5_counts = Counter(s[:k_p5] for s in st_a if len(s) >= k_p5 and "N" not in s[:k_p5])
         if p5_counts:
             top_p5 = p5_counts.most_common(1)[0][0]
             rem_a, rem_b = [], []
             for a, b in zip(st_a, st_b):
-                if len(a) < 8 or sum(x != y for x, y in zip(a[:8], top_p5)) > 1:
+                if len(a) < k_p5 or sum(x != y for x, y in zip(a[:k_p5], top_p5)) > 1:
                     rem_a.append(a)
                     rem_b.append(b)
             if len(rem_a) < 40:

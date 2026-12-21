@@ -56,7 +56,7 @@ namespace vernier {
 static constexpr std::array<uint8_t, 256> make_base2bit_lut() {
     std::array<uint8_t, 256> t{};
     for (size_t i = 0; i < 256; ++i) t[i] = 4;
-    t['A'] = t['a'] = 0; t['C'] = t['c'] = 1; t['G'] = t['g'] = 2; t['T'] = t['t'] = 3;
+    t['A'] = t['a'] = 0; t['C'] = t['c'] = 1; t['G'] = t['g'] = 2; t['T'] = t['t'] = t['U'] = t['u'] = 3;
     return t;
 }
 static constexpr std::array<uint8_t, 256> BASE2BIT_LUT = make_base2bit_lut();
@@ -64,7 +64,7 @@ static constexpr std::array<uint8_t, 256> BASE2BIT_LUT = make_base2bit_lut();
 static constexpr std::array<char, 256> make_revcomp_lut() {
     std::array<char, 256> t{};
     for (size_t i = 0; i < 256; ++i) t[i] = 'N';
-    t['A'] = t['a'] = 'T'; t['C'] = t['c'] = 'G'; t['G'] = t['g'] = 'C'; t['T'] = t['t'] = 'A';
+    t['A'] = t['a'] = 'T'; t['C'] = t['c'] = 'G'; t['G'] = t['g'] = 'C'; t['T'] = t['t'] = t['U'] = t['u'] = 'A';
     return t;
 }
 static constexpr std::array<char, 256> REVCOMP_LUT = make_revcomp_lut();

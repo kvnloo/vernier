@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <random>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -75,7 +76,7 @@ static inline bool pack_dna_inline(const std::string& s, uint64_t& out) {
             case 'A': case 'a': b = 0; break;
             case 'C': case 'c': b = 1; break;
             case 'G': case 'g': b = 2; break;
-            case 'T': case 't': b = 3; break;
+            case 'T': case 't': case 'U': case 'u': b = 3; break;
             default: return false;
         }
         v |= (b << (2 * i));
@@ -387,7 +388,7 @@ struct MolAccumulator {
                     case 'A': case 'a': umi_base_cnt[0]++; break;
                     case 'C': case 'c': umi_base_cnt[1]++; break;
                     case 'G': case 'g': umi_base_cnt[2]++; break;
-                    case 'T': case 't': umi_base_cnt[3]++; break;
+                    case 'T': case 't': case 'U': case 'u': umi_base_cnt[3]++; break;
                     default: break;
                 }
             }
@@ -759,301 +760,956 @@ struct CavityInverter {
     }
 };
 
-// Full Native C++20/OpenMP Bounded-RAM Quantification Engine:
-//   - Barcode-hash disk-sharded external spill for 500M-2B reads in bounded spill memory (bit-exact with in-memory!)
-//   - 2-bit packed uint64_t neighbour probing (~24 B/item instead of 4.5 KB/CB & 3.3 KB/UMI!)
-//   - Opt-in isoform CSR matrix (compute_isoforms) & incremental memory release
-//   - 64-bit record indexing (zero uint32_t wrap above 4.29B reads!)
 
-// Exact closed-form (zero-RNG) expected Bhattacharyya affinity E[sum_g sqrt(c_g * p_g)] under Mult(n, p),
-// via Poissonization with exact 3rd-order series (lam < 0.05), exact Poisson sum (0.05..100),
-// and exact O(1) asymptotic sqrt(lam * p) * (1 - 1/(8*lam)) for lam > 100.
-static inline double exact_bhatt_mean(const std::vector<double>& p_nz, double n_val) {
-    double mu_sum = 0.0;
-    for (double pg : p_nz) {
-        const double lam = n_val * pg;
-        if (lam <= 0.0) continue;
-        const double sp = std::sqrt(pg);
-        if (lam < 0.05) {
-            const double p1 = lam * std::exp(-lam);
-            const double p2 = 0.5 * lam * p1;
-            const double p3 = (1.0 / 3.0) * lam * p2;
-            mu_sum += sp * (p1 + 1.4142135623730951 * p2 + 1.7320508075688772 * p3);
-        } else if (lam > 100.0) {
-            mu_sum += sp * std::sqrt(lam) * (1.0 - 1.0 / (8.0 * lam));
-        } else {
-            const double sq = std::sqrt(lam);
-            const double log_lam = std::log(lam);
-            const int c_lo = (lam > 25.0) ? std::max(1, static_cast<int>(std::floor(lam - 6.0 * sq))) : 1;
-            const int c_hi = (lam > 25.0) ? static_cast<int>(std::ceil(lam + 6.0 * sq))
-                                          : static_cast<int>(std::ceil(lam + 7.0 * sq + 5.0));
-            double ef = 0.0;
-            for (int c = c_lo; c <= c_hi; ++c) {
-                const double cd = static_cast<double>(c);
-                const double pmf = std::exp(cd * log_lam - lam - std::lgamma(cd + 1.0));
-                ef += pmf * std::sqrt(cd) * sp;
-            }
-            mu_sum += ef;
-        }
-    }
-    return mu_sum;
+// =============================================================================
+// Stage 6: Exact Two-Sample Harmonic-M_eff Compositional Cell Caller
+//   Tests every barcode i (raw integer molecule counts c_i, total u_i) against
+//   the unbiased equal-barcode ambient pool p_amb = (1/|A|) sum_{j in A} c_j/u_j
+//   with exact variance-matched harmonic effective pool size:
+//     M_eff = |A|^2 / sum_{j in A} (1 / u_j)   (Var(p_amb[g]) = p_g(1-p_g)/M_eff)
+//   and exact integer-molecule Good-Turing unseen mass pu_mol = N1_mol/(M_raw+1)
+//   (continuous mass-conserving EM counts, zero ceil(v-0.5) paralog erasure, exact split-independent 1D Component B,
+//   zero post-hoc p-value floor, zero knee branch):
+//     (A) Exact 2-sample 2xG contingency-table G-test G^{(2)}_i comparing (c_i, u_i)
+//         to (M_eff * p_amb, M_eff), calibrated by 2-sample (c*, A*) Monte Carlo.
+//     (B) 31 canonical 5-fold cross-fits (80% train / 20% test) with depth-matched split-conformal guard, combined via Meinshausen-Meier-Buhlmann
+//         (2009) 2 * median aggregation, disjoint ambient/high pools, collapsed
+//         Good-Turing unseen category, exact 2-sample effective sample size
+//         n_eff = u_i * M_eff_loo / (u_i + M_eff_loo) inside Lugannani-Rice
+//         Saddlepoint, and 2-pass ambient refinement (zero iteration-parity 2-cycle).
+//   Combined via Bonferroni-of-2 under Benjamini-Hochberg FDR control (alpha = 0.01).
+// =============================================================================
+static inline double comp_xlogx(double x) {
+    return (x > 0.0) ? (x * std::log(x)) : 0.0;
 }
 
-// Compute depth-invariant EM-unbiased excess Hellinger divergence h2_j = max(0, 1 - B_j / E[B | u_j, p_ref])
-// for candidate droplets against reference profile p_ref (20-point log-UMI grid, OpenMP-parallel, zero RNG).
-static inline std::vector<double> compute_depth_invariant_h2(
-    const QuantResult& qr,
-    const std::vector<size_t>& cand_idx,
-    const std::vector<double>& u_cand,
-    double u_min,
-    double u_max,
-    const std::vector<double>& sp_ref,
-    const std::vector<double>& p_nz,
-    uint32_t n_genes,
-    int n_threads
+struct CompAliasTable {
+    int n = 0;
+    std::vector<double> prob;
+    std::vector<int> alias;
+    void build(const std::vector<double>& p) {
+        n = static_cast<int>(p.size());
+        prob.assign(static_cast<size_t>(n), 0.0);
+        alias.assign(static_cast<size_t>(n), 0);
+        if (n == 0) return;
+        std::vector<int> small, large;
+        small.reserve(static_cast<size_t>(n));
+        large.reserve(static_cast<size_t>(n));
+        std::vector<double> sc(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            sc[static_cast<size_t>(i)] = p[static_cast<size_t>(i)] * double(n);
+            (sc[static_cast<size_t>(i)] < 1.0 ? small : large).push_back(i);
+        }
+        while (!small.empty() && !large.empty()) {
+            int l = small.back(); small.pop_back();
+            int g = large.back(); large.pop_back();
+            prob[static_cast<size_t>(l)] = sc[static_cast<size_t>(l)];
+            alias[static_cast<size_t>(l)] = g;
+            sc[static_cast<size_t>(g)] = (sc[static_cast<size_t>(g)] + sc[static_cast<size_t>(l)]) - 1.0;
+            (sc[static_cast<size_t>(g)] < 1.0 ? small : large).push_back(g);
+        }
+        for (int g : large) prob[static_cast<size_t>(g)] = 1.0;
+        for (int l : small) prob[static_cast<size_t>(l)] = 1.0;
+    }
+    inline int sample(uint64_t& state) const {
+        state ^= state >> 12; state ^= state << 25; state ^= state >> 27;
+        uint64_t r = state * 2685821657736338717ULL;
+        int i = static_cast<int>((r >> 32) % static_cast<uint64_t>(n));
+        double u = static_cast<double>(r & 0xFFFFFFFFULL) * (1.0 / 4294967296.0);
+        return (u < prob[static_cast<size_t>(i)]) ? i : alias[static_cast<size_t>(i)];
+    }
+};
+
+static inline double comp_gamma_sf(double k, double x) {
+    if (x <= 0.0) return 1.0;
+    if (k <= 0.0) return 0.0;
+    const double lgk = std::lgamma(k);
+    if (x < k + 1.0) {
+        double ap = k, sum = 1.0 / k, del = sum;
+        for (int n = 1; n <= 400; ++n) {
+            ap += 1.0; del *= x / ap; sum += del;
+            if (std::fabs(del) < std::fabs(sum) * 1e-14) break;
+        }
+        return std::clamp(1.0 - sum * std::exp(-x + k * std::log(x) - lgk), 0.0, 1.0);
+    }
+    double b = x + 1.0 - k, c = 1e30, d = 1.0 / b, h = d;
+    for (int i = 1; i <= 400; ++i) {
+        double an = -double(i) * (double(i) - k);
+        b += 2.0;
+        d = an * d + b; if (std::fabs(d) < 1e-30) d = 1e-30;
+        c = b + an / c; if (std::fabs(c) < 1e-30) c = 1e-30;
+        d = 1.0 / d;
+        double del = d * c;
+        h *= del;
+        if (std::fabs(del - 1.0) < 1e-14) break;
+    }
+    return std::clamp(std::exp(-x + k * std::log(x) - lgk) * h, 0.0, 1.0);
+}
+
+static inline double comp_shifted_gamma_sf(double x, double mu, double sd, double skew) {
+    if (sd <= 1e-12) return (x > mu + 1e-12) ? 0.0 : 1.0;
+    double z = (x - mu) / sd;
+    if (skew < 0.05) return 0.5 * std::erfc(z * 0.7071067811865475244);
+    double k = 4.0 / (skew * skew);
+    double theta = 0.5 * skew * sd;
+    double x0 = mu - k * theta;
+    double xs = (x - x0) / theta;
+    if (xs <= 0.0) return 1.0;
+    return comp_gamma_sf(k, xs);
+}
+
+static inline void comp_bh_fdr(const std::vector<double>& pvals, std::vector<double>& qvals) {
+    const size_t n = pvals.size();
+    qvals.assign(n, 1.0);
+    std::vector<size_t> pord(n);
+    std::iota(pord.begin(), pord.end(), 0);
+    std::stable_sort(pord.begin(), pord.end(), [&](size_t a, size_t b) { return pvals[a] < pvals[b]; });
+    double run_min = 1.0;
+    for (int64_t r = static_cast<int64_t>(n) - 1; r >= 0; --r) {
+        double v = pvals[pord[static_cast<size_t>(r)]] * (double(n) / double(r + 1));
+        if (v < run_min) run_min = v;
+        qvals[pord[static_cast<size_t>(r)]] = std::min(1.0, run_min);
+    }
+}
+
+struct CompExact2SampleSaddle {
+    std::vector<double> p, w;
+    double mu1 = 0.0, var1 = 1e-12, w_max = 0.0, p_at_max = 0.0;
+    std::vector<double> t_g, k_g, kp_g, kpp_g;
+    std::vector<std::pair<double, double>> w_sorted;
+    std::vector<double> tail1;
+
+    void build(const std::vector<double>& probs, const std::vector<double>& weights, int n_threads = 1) {
+        (void)n_threads;
+        p.clear(); w.clear();
+        std::vector<std::pair<double, double>> wp;
+        wp.reserve(probs.size());
+        for (size_t g = 0; g < probs.size(); ++g) {
+            if (probs[g] > 0.0) wp.push_back({weights[g], probs[g]});
+        }
+        const size_t G = wp.size();
+        if (G == 0) return;
+        std::sort(wp.begin(), wp.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+        });
+        w.resize(G); p.resize(G);
+        for (size_t i = 0; i < G; ++i) { w[i] = wp[i].first; p[i] = wp[i].second; }
+        mu1 = 0.0; w_max = w[0];
+        for (size_t i = 0; i < G; ++i) {
+            mu1 += p[i] * w[i];
+            if (w[i] > w_max) w_max = w[i];
+        }
+        var1 = 0.0; p_at_max = 0.0;
+        for (size_t i = 0; i < G; ++i) {
+            double d = w[i] - mu1;
+            var1 += p[i] * d * d;
+            if (w[i] >= w_max - 1e-12) p_at_max += p[i];
+        }
+        if (var1 < 1e-12) var1 = 1e-12;
+
+        w_sorted.resize(G);
+        for (size_t i = 0; i < G; ++i) w_sorted[i] = {w[i], p[i]};
+        std::sort(w_sorted.begin(), w_sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        tail1.resize(G);
+        double acc = 0.0;
+        for (int64_t i = static_cast<int64_t>(G) - 1; i >= 0; --i) {
+            acc += w_sorted[static_cast<size_t>(i)].second;
+            tail1[static_cast<size_t>(i)] = std::min(1.0, acc);
+        }
+
+        const double scale = 1.0 / std::sqrt(var1);
+        constexpr int N_GRID = 128;
+        std::vector<double> tv(N_GRID + 1, 0.0), kv(N_GRID + 1, 0.0), kpv(N_GRID + 1, 0.0), kppv(N_GRID + 1, 0.0);
+        std::vector<uint8_t> ok(N_GRID + 1, 0);
+        #pragma omp parallel for schedule(static) num_threads(std::max(1, n_threads))
+        for (int i = 0; i <= N_GRID; ++i) {
+            double frac = double(i) / double(N_GRID);
+            double t = (i == 0) ? 0.0 : (40.0 * scale * (std::pow(1000.0, frac) - 1.0) / 999.0);
+            double mx = -1e300;
+            for (size_t j = 0; j < G; ++j) { double v = t * w[j]; if (v > mx) mx = v; }
+            double z0 = 0.0, z1 = 0.0, z2 = 0.0;
+            for (size_t j = 0; j < G; ++j) {
+                double e = p[j] * std::exp(t * w[j] - mx);
+                z0 += e; z1 += e * w[j]; z2 += e * w[j] * w[j];
+            }
+            if (z0 <= 0.0) continue;
+            double k = mx + std::log(z0);
+            double kp = z1 / z0;
+            double kpp = std::max(1e-15, (z2 / z0) - kp * kp);
+            tv[static_cast<size_t>(i)] = t;
+            kv[static_cast<size_t>(i)] = k;
+            kpv[static_cast<size_t>(i)] = kp;
+            kppv[static_cast<size_t>(i)] = kpp;
+            ok[static_cast<size_t>(i)] = 1;
+        }
+        t_g.clear(); k_g.clear(); kp_g.clear(); kpp_g.clear();
+        for (int i = 0; i <= N_GRID; ++i) {
+            if (!ok[static_cast<size_t>(i)]) break;
+            if (!kp_g.empty() && kpv[static_cast<size_t>(i)] <= kp_g.back() + 1e-12) continue;
+            t_g.push_back(tv[static_cast<size_t>(i)]);
+            k_g.push_back(kv[static_cast<size_t>(i)]);
+            kp_g.push_back(kpv[static_cast<size_t>(i)]);
+            kpp_g.push_back(kppv[static_cast<size_t>(i)]);
+        }
+    }
+
+    inline double sf(double u_i, double M_eff_loo, double xbar, double pu_unseen = 0.0) const {
+        if (w_sorted.empty() || u_i <= 0.0 || M_eff_loo <= 1.0) return 1.0;
+        const double n_eff = (u_i * M_eff_loo) / (u_i + M_eff_loo);
+        if (xbar <= mu1) return 0.5 * std::erfc((xbar - mu1) * std::sqrt(n_eff / (2.0 * var1)));
+        if (u_i <= 1.01) {
+            auto it = std::lower_bound(w_sorted.begin(), w_sorted.end(), std::make_pair(xbar - 1e-12, -1.0));
+            double t_mass = (it == w_sorted.end()) ? p_at_max : tail1[static_cast<size_t>(it - w_sorted.begin())];
+            return std::clamp(std::max(pu_unseen, (1.0 + t_mass * M_eff_loo) / (1.0 + M_eff_loo)), 0.0, 1.0);
+        }
+        if (xbar >= w_max - 1e-12 || kp_g.size() < 2) {
+            double pm = std::max(1.0 / (1.0 + M_eff_loo), p_at_max);
+            return std::pow(pm, n_eff);
+        }
+        auto ub = std::lower_bound(kp_g.begin(), kp_g.end(), xbar);
+        size_t idx = static_cast<size_t>(ub - kp_g.begin());
+        if (idx == 0) return 0.5;
+        if (idx >= kp_g.size()) {
+            size_t last = kp_g.size() - 1;
+            double ex = n_eff * (k_g[last] - t_g[last] * xbar);
+            return (ex < -700.0) ? 0.0 : std::min(1.0, std::exp(ex));
+        }
+        double f = (xbar - kp_g[idx - 1]) / std::max(1e-15, kp_g[idx] - kp_g[idx - 1]);
+        double t = (1.0 - f) * t_g[idx - 1] + f * t_g[idx];
+        double k = (1.0 - f) * k_g[idx - 1] + f * k_g[idx];
+        double kpp = (1.0 - f) * kpp_g[idx - 1] + f * kpp_g[idx];
+        double r2 = std::max(0.0, 2.0 * n_eff * (t * xbar - k));
+        if (r2 < 1e-10) return 0.5 * std::erfc((xbar - mu1) * std::sqrt(n_eff / (2.0 * var1)));
+        double ww = std::sqrt(r2);
+        double uu = t * std::sqrt(n_eff * kpp);
+        double phi = 0.3989422804014327 * std::exp(-0.5 * ww * ww);
+        double tail = 0.5 * std::erfc(ww * 0.7071067811865475244);
+        double corr = (uu > 1e-9 && ww > 1e-9) ? (phi * (1.0 / uu - 1.0 / ww)) : 0.0;
+        double pv = tail + corr;
+        if (!std::isfinite(pv) || pv < 0.0) pv = tail;
+        return std::clamp(pv, 0.0, 1.0);
+    }
+};
+
+static inline void comp_build_eqbc_ambient(
+    const std::vector<size_t>& idxs,
+    const std::vector<uint8_t>& amb,
+    const std::vector<size_t>& indptr,
+    const std::vector<uint32_t>& indices,
+    const std::vector<double>& data,
+    const std::vector<double>& u,
+    const std::vector<double>& All_raw,
+    size_t n_genes,
+    std::vector<double>& p_out,
+    double& out_n_bc,
+    double& out_sum_inv_u,
+    double& out_M_eff,
+    double& out_pu_mol
 ) {
-    const size_t n_cand = cand_idx.size();
-    std::vector<double> b_stat(n_cand, 0.0);
-    for (size_t j = 0; j < n_cand; ++j) {
-        const size_t ci = cand_idx[j];
-        const int64_t a = qr.X_tot.indptr[ci], b = qr.X_tot.indptr[ci + 1];
-        double bs = 0.0;
-        for (int64_t k = a; k < b; ++k) {
-            double c = std::max(0.0, double(qr.X_tot.data[k]));
-            uint32_t g = static_cast<uint32_t>(qr.X_tot.indices[k]);
-            if (c > 0.0 && g < n_genes && sp_ref[g] > 0.0) {
-                bs += c * sp_ref[g] / std::sqrt(std::max(1.0, c));
-            }
+    std::vector<double> g_eq(n_genes, 0.0);
+    std::vector<double> g_mol(n_genes, 0.0);
+    double n_bc = 0.0, sum_inv_u = 0.0, M_raw = 0.0;
+    for (size_t i : idxs) if (amb[i] && u[i] > 0.0) {
+        double inv_u = 1.0 / u[i];
+        n_bc += 1.0;
+        sum_inv_u += inv_u;
+        M_raw += u[i];
+        for (size_t k = indptr[i]; k < indptr[i + 1]; ++k) {
+            uint32_t g = indices[k];
+            g_eq[g] += data[k] * inv_u;
+            g_mol[g] += data[k];
         }
-        b_stat[j] = bs;
     }
+    out_n_bc = n_bc;
+    out_sum_inv_u = sum_inv_u;
+    out_M_eff = (sum_inv_u > 0.0) ? ((n_bc * n_bc) / sum_inv_u) : 0.0;
+    p_out.assign(n_genes, 0.0);
+    out_pu_mol = 0.0;
+    if (n_bc <= 0.0 || M_raw <= 0.0) return;
 
-    constexpr int NG = 20;
-    const double n_lo = std::max(5.0, u_min);
-    const double n_hi = std::max(n_lo + 1.0, u_max);
-    std::vector<double> nv_grid;
-    nv_grid.reserve(NG);
-    double prev_n = -1.0;
-    for (int k = 0; k < NG; ++k) {
-        double frac = double(k) / double(NG - 1);
-        double nv = std::floor(n_lo * std::pow(n_hi / n_lo, frac) + 0.5);
-        if (nv <= prev_n) continue;
-        prev_n = nv;
-        nv_grid.push_back(nv);
+    double n1 = 0.0;
+    int64_t n0 = 0, n_act = 0;
+    for (size_t g = 0; g < n_genes; ++g) if (All_raw[g] > 0.0) {
+        n_act++;
+        if (g_mol[g] > 0.0 && g_mol[g] <= 1.0 + 1e-6) n1 += g_mol[g];
+        else if (g_mol[g] <= 0.0) n0++;
     }
-    const size_t n_grid = nv_grid.size();
-    std::vector<double> log_ng(n_grid), mu_ng(n_grid);
-    const int gt_nt = std::max(1, std::min<int>(n_threads, static_cast<int>(n_grid)));
-    (void)gt_nt;
-    #pragma omp parallel for num_threads(gt_nt) schedule(static)
-    for (size_t k = 0; k < n_grid; ++k) {
-        log_ng[k] = std::log(nv_grid[k]);
-        mu_ng[k] = exact_bhatt_mean(p_nz, nv_grid[k]);
+    double pu = 0.0;
+    if (n0 > 0) {
+        if (n1 > 0.0) pu = std::min(1.0, n1 / (M_raw + 1.0));
+        else pu = double(n0) / (M_raw + double(std::max<int64_t>(1, n_act)));
     }
-
-    std::vector<double> h2(n_cand, 0.0);
-    for (size_t j = 0; j < n_cand; ++j) {
-        double u = std::max(1.0, u_cand[j]);
-        double lx = std::log(u);
-        double mu_i = mu_ng.front();
-        if (n_grid > 1) {
-            if (lx >= log_ng.back()) mu_i = mu_ng.back();
-            else if (lx > log_ng.front()) {
-                auto it = std::upper_bound(log_ng.begin(), log_ng.end(), lx);
-                size_t hi = static_cast<size_t>(it - log_ng.begin());
-                size_t lo = hi - 1;
-                double t = (lx - log_ng[lo]) / std::max(1e-12, log_ng[hi] - log_ng[lo]);
-                mu_i = mu_ng[lo] + t * (mu_ng[hi] - mu_ng[lo]);
-            }
-        }
-        h2[j] = std::max(0.0, 1.0 - b_stat[j] / std::max(1e-9, mu_i));
+    out_pu_mol = pu;
+    const double inv_n = 1.0 / n_bc;
+    const double inv_n0 = (n0 > 0) ? (pu / double(n0)) : 0.0;
+    double psum = 0.0;
+    for (size_t g = 0; g < n_genes; ++g) if (All_raw[g] > 0.0) {
+        p_out[g] = (g_eq[g] > 0.0) ? ((1.0 - pu) * (g_eq[g] * inv_n)) : inv_n0;
+        psum += p_out[g];
     }
-    return h2;
+    if (psum > 0.0) {
+        double inv_s = 1.0 / psum;
+        for (double& v : p_out) v *= inv_s;
+    }
 }
 
-// Stage 6b: Scale-invariant, zero-UMI-cutoff, dual-reference (p_bot & p_empty) depth-invariant
-// Bhattacharyya/Hellinger 2D (h2, log10(u)) ambient-soup plateau refinement.
-// Ties candidate lower-quartile profile p_bot directly to empirical empty-droplet RNA p_empty
-// via symmetric h2_j = 0.5 * (h2(j, p_bot) + h2(j, p_empty)), preventing false removal of real
-// small homogeneous cell populations distinct from ambient RNA while cleanly eliminating deep
-// high-ambient snRNA soup plateaus.
-static inline void refine_p_cell_ambient_bhatt(QuantResult& qr, uint32_t n_genes, int n_threads = 1) {
-    const size_t n_cells = qr.obs_p_cell.size();
-    if (n_cells < 70 || n_genes < 10 || qr.X_tot.indptr.size() != n_cells + 1) return;
+static inline int64_t call_cells_dm_gtest_csr(
+    size_t n_obs,
+    size_t n_genes,
+    const int64_t* csr_indptr,
+    const int32_t* csr_indices,
+    const float* csr_data,
+    std::vector<float>& out_p_cell,
+    std::vector<uint8_t>& out_is_cell,
+    int n_threads = 1,
+    double fdr_alpha = 0.01,
+    int n_mc = 2048,
+    uint64_t mc_seed = 42ULL,
+    const uint64_t* obs_hashes = nullptr
+) {
+    out_p_cell.assign(n_obs, 0.0f);
+    out_is_cell.assign(n_obs, 0);
+    if (n_obs == 0) return 0;
+    if (n_obs < 20 || n_genes < 2) {
+        out_p_cell.assign(n_obs, 1.0f);
+        out_is_cell.assign(n_obs, 1);
+        return static_cast<int64_t>(n_obs);
+    }
 
-    std::vector<size_t> cand_idx;
-    cand_idx.reserve(n_cells / 4 + 16);
-    std::vector<double> ep_sum(n_genes, 0.0);
-    size_t n_empty = 0;
-    double ep_tot = 0.0;
-    for (size_t i = 0; i < n_cells; ++i) {
-        if (qr.obs_p_cell[i] >= 0.5f) {
-            cand_idx.push_back(i);
-        } else {
-            n_empty++;
-            const int64_t a = qr.X_tot.indptr[i], b = qr.X_tot.indptr[i + 1];
-            for (int64_t k = a; k < b; ++k) {
-                uint32_t g = static_cast<uint32_t>(qr.X_tot.indices[k]);
-                double v = std::max(0.0, double(qr.X_tot.data[k]));
-                if (g < n_genes && v > 0.0) { ep_sum[g] += v; ep_tot += v; }
+    const int nt = std::max(1, n_threads);
+    (void)nt;
+    const int n_rep = std::max(64, std::min(n_mc, 2048));
+
+    // Exact continuous EM molecule counts (zero ceil(v-0.5) paralog erasure; bit-identical on integer counts)
+    std::vector<size_t> indptr(n_obs + 1, 0);
+    std::vector<uint32_t> indices;
+    std::vector<double> data;
+    const size_t est_nnz = static_cast<size_t>(std::max<int64_t>(0, csr_indptr[n_obs]));
+    indices.reserve(est_nnz);
+    data.reserve(est_nnz);
+    std::vector<double> u(n_obs, 0.0);
+    std::vector<double> All_raw(n_genes, 0.0);
+    std::vector<uint64_t> row_hash(n_obs, 0ULL);
+    int u_max = 0;
+
+    for (size_t i = 0; i < n_obs; ++i) {
+        indptr[i] = indices.size();
+        double ui = 0.0;
+        uint64_t h = 14695981039346656037ULL;
+        for (int64_t k = csr_indptr[i]; k < csr_indptr[i + 1]; ++k) {
+            float fv = csr_data[k];
+            if (!(fv > 0.0f)) continue;
+            uint32_t g = static_cast<uint32_t>(csr_indices[k]);
+            if (g >= n_genes) continue;
+            if (!obs_hashes) {
+                uint32_t fbits = 0;
+                std::memcpy(&fbits, &fv, sizeof(uint32_t));
+                h ^= (static_cast<uint64_t>(g) << 32) ^ static_cast<uint64_t>(fbits);
+                h *= 1099511628211ULL;
+            }
+            double c = double(fv);
+            indices.push_back(g);
+            data.push_back(c);
+            ui += c;
+            All_raw[g] += c;
+        }
+        u[i] = ui;
+        row_hash[i] = obs_hashes ? obs_hashes[i] : h;
+        int ui_i = static_cast<int>(std::llround(ui));
+        if (ui_i > u_max) u_max = ui_i;
+    }
+    indptr[n_obs] = indices.size();
+    if (u_max <= 0) return 0;
+
+    // Canonical barcode order for bit-exact floating-point summation invariance under row permutation
+    std::vector<size_t> ord(n_obs);
+    std::iota(ord.begin(), ord.end(), 0);
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+        if (u[a] != u[b]) return u[a] < u[b];
+        return row_hash[a] < row_hash[b];
+    });
+    const double u_med = u[ord[n_obs / 2]];
+
+    // =========================================================================
+    // Component A: Exact 2-Sample 2xG Contingency-Table G-Test (Harmonic M_eff)
+    // =========================================================================
+    std::vector<uint8_t> amb_a(n_obs, 0), prev_called_a(n_obs, 0);
+    for (size_t i = 0; i < n_obs; ++i) if (u[i] <= u_med) amb_a[i] = 1;
+    std::vector<double> pvals_a(n_obs, 1.0), qvals_a(n_obs, 1.0);
+
+    for (int it = 0; it < 2; ++it) {
+        std::vector<double> p_amb;
+        double n_bc = 0.0, s_inv_u = 0.0, M_eff = 0.0, pu_mol = 0.0;
+        comp_build_eqbc_ambient(ord, amb_a, indptr, indices, data, u, All_raw, n_genes, p_amb, n_bc, s_inv_u, M_eff, pu_mol);
+        if (M_eff < 10.0) break;
+
+        std::vector<double> A_eff(n_genes, 0.0);
+        const double mean_sc = M_eff / std::max(1.0, n_bc);
+        for (size_t i : ord) if (amb_a[i] && u[i] > 0.0) {
+            double sc = mean_sc / double(u[i]);
+            for (size_t k = indptr[i]; k < indptr[i + 1]; ++k) A_eff[indices[k]] += double(data[k]) * sc;
+        }
+
+        std::vector<double> G2_obs(n_obs, 0.0);
+        #pragma omp parallel for schedule(static) num_threads(nt)
+        for (size_t i = 0; i < n_obs; ++i) {
+            double ui = u[i];
+            if (ui <= 0.0) continue;
+            double n_loo = amb_a[i] ? (n_bc - 1.0) : n_bc;
+            double siu_loo = amb_a[i] ? (s_inv_u - 1.0 / double(ui)) : s_inv_u;
+            double M_loo = (siu_loo > 1e-12 && n_loo >= 2.0) ? ((n_loo * n_loo) / siu_loo) : 0.0;
+            if (M_loo <= 2.0) continue;
+            double sc_self = amb_a[i] ? (mean_sc / double(ui)) : 0.0;
+            double renorm = amb_a[i] ? (M_loo / std::max(1e-9, M_eff - mean_sc)) : 1.0;
+            double s = 0.0;
+            for (size_t k = indptr[i]; k < indptr[i + 1]; ++k) {
+                double cg = double(data[k]);
+                double ag = std::max(0.0, (A_eff[indices[k]] - cg * sc_self) * renorm);
+                s += comp_xlogx(cg) + comp_xlogx(ag) - comp_xlogx(cg + ag);
+            }
+            s -= (comp_xlogx(double(ui)) + comp_xlogx(M_loo) - comp_xlogx(double(ui) + M_loo));
+            G2_obs[i] = std::max(0.0, 2.0 * s);
+        }
+
+        // De-bias Component A's simulation distribution via Kiefer-Wolfowitz (1956)
+        // Poisson-mixture NPMLE on the ambient pool frequency-of-frequencies {(r, N_r)}
+        // augmented with Chao1 unseen-gene count N_0 = ceil(c1^2 / (2*c2)).
+        // Strictly invariant to adding/removing all-zero gene columns (no n_genes cap)
+        // and deconvolves flat backgrounds even in the presence of dominant genes.
+        std::vector<double> p_act;
+        double M_sim_eff = M_eff;
+        if (n_bc >= double(n_obs) - 0.5 && n_bc > 2.0) {
+            double mean_inv_u = s_inv_u / n_bc;
+            double siu_loo_avg = std::max(1e-12, s_inv_u - mean_inv_u);
+            M_sim_eff = ((n_bc - 1.0) * (n_bc - 1.0)) / siu_loo_avg;
+        }
+        {
+            std::vector<double> gm(n_genes, 0.0);
+            double m_raw_a = 0.0;
+            for (size_t i : ord) if (amb_a[i] && u[i] > 0.0) {
+                m_raw_a += u[i];
+                for (size_t k = indptr[i]; k < indptr[i + 1]; ++k) gm[indices[k]] += data[k];
+            }
+            std::vector<int64_t> nz_gm;
+            nz_gm.reserve(n_genes);
+            int64_t c1 = 0, c2 = 0, gm_max = 0;
+            for (size_t g = 0; g < n_genes; ++g) {
+                if (gm[g] <= 0.0) continue;
+                int64_t c = std::max<int64_t>(1, static_cast<int64_t>(std::llround(gm[g])));
+                nz_gm.push_back(c);
+                if (c == 1) c1++;
+                else if (c == 2) c2++;
+                if (c > gm_max) gm_max = c;
+            }
+            const size_t n_seen = nz_gm.size();
+            size_t k_unseen = 0;
+            if (c1 > 0 && m_raw_a > 0.0) {
+                double chao = (c2 > 0)
+                    ? (double(c1) * double(c1) / (2.0 * double(c2)))
+                    : (0.5 * double(c1) * double(std::max<int64_t>(0, c1 - 1)));
+                k_unseen = static_cast<size_t>(std::max(1.0, std::ceil(chao)));
+                const size_t k_cap = std::max<size_t>(1000, static_cast<size_t>(m_raw_a) * 20);
+                if (k_unseen > k_cap) k_unseen = k_cap;
+            }
+            const size_t s_hat = n_seen + k_unseen;
+            if (s_hat >= 2 && m_raw_a > 0.0) {
+                std::sort(nz_gm.begin(), nz_gm.end());
+                std::vector<int64_t> uniq_r;
+                std::vector<double> uniq_n;
+                if (k_unseen > 0) { uniq_r.push_back(0); uniq_n.push_back(double(k_unseen)); }
+                for (size_t i = 0; i < n_seen; ) {
+                    size_t j = i + 1;
+                    while (j < n_seen && nz_gm[j] == nz_gm[i]) ++j;
+                    uniq_r.push_back(nz_gm[i]);
+                    uniq_n.push_back(double(j - i));
+                    i = j;
+                }
+                const size_t U = uniq_r.size();
+
+                // Build log-spaced Poisson-rate support grid spanning [lam_min, gm_max] + exact bulk mean
+                const double mean_gm = double(m_raw_a) / double(s_hat);
+                const double lam_min = 0.25 * std::min(1.0, mean_gm);
+                const double lam_max = std::max(double(gm_max), mean_gm + 1e-6);
+                constexpr int M_GRID = 64;
+                std::vector<double> grid_lam;
+                grid_lam.reserve(M_GRID + 2);
+                const double l0 = std::log(lam_min);
+                const double l1 = std::log(lam_max);
+                for (int m = 0; m < M_GRID; ++m) {
+                    grid_lam.push_back(std::exp(l0 + (l1 - l0) * double(m) / double(M_GRID - 1)));
+                }
+                grid_lam.push_back(mean_gm);
+                std::sort(grid_lam.begin(), grid_lam.end());
+                const size_t M = grid_lam.size();
+
+                // Precompute Poisson log-likelihood matrix L[u, m] = log Pois(r_u; lam_m)
+                std::vector<double> log_lam(M), lfact(U);
+                for (size_t m = 0; m < M; ++m) log_lam[m] = std::log(grid_lam[m]);
+                for (size_t ui = 0; ui < U; ++ui) lfact[ui] = std::lgamma(double(uniq_r[ui]) + 1.0);
+                std::vector<double> lik(U * M, 0.0);
+                for (size_t ui = 0; ui < U; ++ui) {
+                    const double r = double(uniq_r[ui]);
+                    double mx = -1e300;
+                    for (size_t m = 0; m < M; ++m) {
+                        double lv = r * log_lam[m] - grid_lam[m] - lfact[ui];
+                        lik[ui * M + m] = lv;
+                        if (lv > mx) mx = lv;
+                    }
+                    for (size_t m = 0; m < M; ++m) {
+                        double d = lik[ui * M + m] - mx;
+                        lik[ui * M + m] = (d > -700.0) ? std::exp(d) : 0.0;
+                    }
+                }
+
+                // Kiefer-Wolfowitz NPMLE EM (40 iterations on strictly concave Poisson-mixture log-likelihood)
+                std::vector<double> pi(M, 1.0 / double(M)), pi_new(M, 0.0);
+                const double inv_s_hat = 1.0 / double(s_hat);
+                for (int em = 0; em < 40; ++em) {
+                    std::fill(pi_new.begin(), pi_new.end(), 0.0);
+                    for (size_t ui = 0; ui < U; ++ui) {
+                        const double* row = &lik[ui * M];
+                        double denom = 0.0;
+                        for (size_t m = 0; m < M; ++m) denom += pi[m] * row[m];
+                        if (denom <= 0.0) continue;
+                        double w_u = uniq_n[ui] / denom;
+                        for (size_t m = 0; m < M; ++m) pi_new[m] += w_u * pi[m] * row[m];
+                    }
+                    double ps = 0.0;
+                    for (size_t m = 0; m < M; ++m) { pi[m] = pi_new[m] * inv_s_hat; ps += pi[m]; }
+                    if (ps > 0.0) { double inv = 1.0 / ps; for (double& v : pi) v *= inv; }
+                }
+
+                // Compute exact Bayes posterior mean lambda_hat(r_u) = E_G[lambda | gm = r_u]
+                std::vector<double> post_lam(U, 0.0);
+                double tot_lam = 0.0;
+                for (size_t ui = 0; ui < U; ++ui) {
+                    const double* row = &lik[ui * M];
+                    double num = 0.0, den = 0.0;
+                    for (size_t m = 0; m < M; ++m) {
+                        double t = pi[m] * row[m];
+                        den += t;
+                        num += t * grid_lam[m];
+                    }
+                    post_lam[ui] = (den > 0.0) ? (num / den) : double(uniq_r[ui]);
+                    tot_lam += uniq_n[ui] * post_lam[ui];
+                }
+                if (tot_lam > 0.0) {
+                    const double inv_tot = 1.0 / tot_lam;
+                    p_act.reserve(s_hat);
+                    for (size_t ui = 0; ui < U; ++ui) {
+                        double pv = post_lam[ui] * inv_tot;
+                        if (pv > 0.0) p_act.insert(p_act.end(), static_cast<size_t>(uniq_n[ui]), pv);
+                    }
+                    std::sort(p_act.begin(), p_act.end(), std::greater<double>());
+                }
+            }
+        }
+        if (p_act.size() < 2) break;
+
+        std::vector<int> grid;
+        std::vector<uint8_t> has_u(static_cast<size_t>(std::min(u_max, 128)) + 1, 0);
+        for (double xf : u) { int x = static_cast<int>(std::llround(xf)); if (x > 0 && x <= 128) has_u[static_cast<size_t>(x)] = 1; }
+        for (size_t x = 1; x < has_u.size(); ++x) if (has_u[x]) grid.push_back(static_cast<int>(x));
+        if (u_max > 128) {
+            double l0 = std::log(128.0), l1 = std::log(double(u_max));
+            for (int k = 1; k <= 40; ++k) {
+                int v = static_cast<int>(std::round(std::exp(l0 + (l1 - l0) * double(k) / 40.0)));
+                if (grid.empty() || v > grid.back()) grid.push_back(v);
+            }
+            if (grid.back() < u_max) grid.push_back(u_max);
+        }
+
+        CompAliasTable at;
+        at.build(p_act);
+        const int G_act = static_cast<int>(p_act.size());
+        const int n_grid = static_cast<int>(grid.size());
+        std::vector<std::vector<double>> sim_G(static_cast<size_t>(n_grid), std::vector<double>(static_cast<size_t>(n_rep), 0.0));
+        int max_walk = 0;
+        for (int gi = 0; gi < n_grid; ++gi) if (grid[static_cast<size_t>(gi)] <= 512) max_walk = grid[static_cast<size_t>(gi)];
+        std::vector<int> d2g(static_cast<size_t>(max_walk + 1), -1);
+        for (int gi = 0; gi < n_grid; ++gi) {
+            if (grid[static_cast<size_t>(gi)] <= max_walk) d2g[static_cast<size_t>(grid[static_cast<size_t>(gi)])] = gi;
+        }
+
+        #pragma omp parallel num_threads(nt)
+        {
+            std::vector<int> A_sim(static_cast<size_t>(G_act), 0), cnt(static_cast<size_t>(G_act), 0), touched;
+            touched.reserve(static_cast<size_t>(std::max(max_walk, 1024)));
+            #pragma omp for schedule(static)
+            for (int r = 0; r < n_rep; ++r) {
+                uint64_t seed_r = mc_seed ^ 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(r + 1 + it * 100003) * 0xbf58476d1ce4e5b9ULL);
+                std::mt19937_64 prng(seed_r);
+                int64_t M_sim = 0;
+                for (int g = 0; g < G_act; ++g) {
+                    int a = std::poisson_distribution<int>(M_sim_eff * p_act[static_cast<size_t>(g)])(prng);
+                    A_sim[static_cast<size_t>(g)] = a;
+                    M_sim += a;
+                }
+                if (M_sim < 2) M_sim = 2;
+                if (max_walk > 0) {
+                    double cur_sum = 0.0;
+                    for (int t = 1; t <= max_walk; ++t) {
+                        int g = at.sample(seed_r);
+                        int oc = cnt[static_cast<size_t>(g)];
+                        int nc = oc + 1;
+                        if (oc == 0) touched.push_back(g);
+                        cnt[static_cast<size_t>(g)] = nc;
+                        double ag = double(A_sim[static_cast<size_t>(g)]);
+                        double old_t = (oc > 0) ? (comp_xlogx(double(oc)) + comp_xlogx(ag) - comp_xlogx(double(oc) + ag)) : 0.0;
+                        double new_t = comp_xlogx(double(nc)) + comp_xlogx(ag) - comp_xlogx(double(nc) + ag);
+                        cur_sum += (new_t - old_t);
+                        int gi = d2g[static_cast<size_t>(t)];
+                        if (gi >= 0) {
+                            double g2 = 2.0 * (cur_sum - (comp_xlogx(double(t)) + comp_xlogx(double(M_sim)) - comp_xlogx(double(t + M_sim))));
+                            sim_G[static_cast<size_t>(gi)][static_cast<size_t>(r)] = std::max(0.0, g2);
+                        }
+                    }
+                    for (int g : touched) cnt[static_cast<size_t>(g)] = 0;
+                    touched.clear();
+                }
+                for (int gi = 0; gi < n_grid; ++gi) {
+                    if (grid[static_cast<size_t>(gi)] <= max_walk) continue;
+                    int nu = grid[static_cast<size_t>(gi)];
+                    double s = 0.0;
+                    if (nu < G_act / 2) {
+                        for (int t = 0; t < nu; ++t) {
+                            int g = at.sample(seed_r);
+                            if (cnt[static_cast<size_t>(g)] == 0) touched.push_back(g);
+                            cnt[static_cast<size_t>(g)]++;
+                        }
+                        for (int g : touched) {
+                            double cg = double(cnt[static_cast<size_t>(g)]);
+                            double ag = double(A_sim[static_cast<size_t>(g)]);
+                            s += comp_xlogx(cg) + comp_xlogx(ag) - comp_xlogx(cg + ag);
+                            cnt[static_cast<size_t>(g)] = 0;
+                        }
+                        touched.clear();
+                    } else {
+                        int64_t nu_act = 0;
+                        for (int g = 0; g < G_act; ++g) {
+                            int c = std::poisson_distribution<int>(double(nu) * p_act[static_cast<size_t>(g)])(prng);
+                            if (c > 0) {
+                                nu_act += c;
+                                double ag = double(A_sim[static_cast<size_t>(g)]);
+                                s += comp_xlogx(double(c)) + comp_xlogx(ag) - comp_xlogx(double(c) + ag);
+                            }
+                        }
+                        nu = static_cast<int>(std::max<int64_t>(1, nu_act));
+                    }
+                    double g2 = 2.0 * (s - (comp_xlogx(double(nu)) + comp_xlogx(double(M_sim)) - comp_xlogx(double(nu + M_sim))));
+                    sim_G[static_cast<size_t>(gi)][static_cast<size_t>(r)] = std::max(0.0, g2);
+                }
+            }
+        }
+
+        std::vector<double> mc_mu(static_cast<size_t>(n_grid), 0.0);
+        std::vector<double> mc_sd(static_cast<size_t>(n_grid), 1.0);
+        std::vector<double> mc_sk(static_cast<size_t>(n_grid), 0.0);
+        for (int gi = 0; gi < n_grid; ++gi) {
+            auto& v = sim_G[static_cast<size_t>(gi)];
+            std::sort(v.begin(), v.end());
+            double inv_m = 1.0 / double(v.size()), mu = 0.0, m2 = 0.0, m3 = 0.0;
+            for (double x : v) mu += x;
+            mu *= inv_m;
+            for (double x : v) { double d = x - mu; m2 += d * d; m3 += d * d * d; }
+            double sd = std::sqrt(std::max(1e-12, m2 * inv_m));
+            double sk = (m2 > 1e-12) ? ((m3 * inv_m) / (sd * sd * sd)) : 0.0;
+            mc_mu[static_cast<size_t>(gi)] = mu;
+            mc_sd[static_cast<size_t>(gi)] = sd;
+            mc_sk[static_cast<size_t>(gi)] = std::max(0.0, sk);
+        }
+
+        pvals_a.assign(n_obs, 1.0);
+        #pragma omp parallel for schedule(static) num_threads(nt)
+        for (size_t i = 0; i < n_obs; ++i) {
+            double ni_f = u[i];
+            if (ni_f <= 0.0) continue;
+            int ni = std::max(1, static_cast<int>(std::llround(ni_f)));
+            if (ni <= max_walk && d2g[static_cast<size_t>(ni)] >= 0) {
+                int gi = d2g[static_cast<size_t>(ni)];
+                const auto& ts = sim_G[static_cast<size_t>(gi)];
+                auto lb = std::lower_bound(ts.begin(), ts.end(), G2_obs[i] - 1e-12);
+                int ge = static_cast<int>(ts.end() - lb);
+                double p_mc = (1.0 + double(ge)) / double(ts.size() + 1);
+                if (ge > 0 || ni_f <= 1.01) pvals_a[i] = p_mc;
+                else pvals_a[i] = std::min(p_mc, comp_shifted_gamma_sf(G2_obs[i], mc_mu[static_cast<size_t>(gi)], mc_sd[static_cast<size_t>(gi)], mc_sk[static_cast<size_t>(gi)]));
+            } else {
+                auto ub = std::lower_bound(grid.begin(), grid.end(), ni);
+                int g1 = static_cast<int>(std::min<ptrdiff_t>(n_grid - 1, ub - grid.begin()));
+                int g0 = std::max(0, g1 - 1);
+                double w_i = (grid[static_cast<size_t>(g1)] == grid[static_cast<size_t>(g0)]) ? 0.0
+                    : double(ni - grid[static_cast<size_t>(g0)]) / double(grid[static_cast<size_t>(g1)] - grid[static_cast<size_t>(g0)]);
+                double mu = (1.0 - w_i) * mc_mu[static_cast<size_t>(g0)] + w_i * mc_mu[static_cast<size_t>(g1)];
+                double sd = std::max(1e-6, (1.0 - w_i) * mc_sd[static_cast<size_t>(g0)] + w_i * mc_sd[static_cast<size_t>(g1)]);
+                double sk = (1.0 - w_i) * mc_sk[static_cast<size_t>(g0)] + w_i * mc_sk[static_cast<size_t>(g1)];
+                pvals_a[i] = comp_shifted_gamma_sf(G2_obs[i], mu, sd, sk);
+            }
+        }
+        comp_bh_fdr(pvals_a, qvals_a);
+        std::vector<uint8_t> cur_called(n_obs, 0);
+        size_t n_call = 0;
+        for (size_t i = 0; i < n_obs; ++i) if (qvals_a[i] <= fdr_alpha) { cur_called[i] = 1; n_call++; }
+        if (n_call == 0 || cur_called == prev_called_a) break;
+        prev_called_a = cur_called;
+        if (n_obs - n_call >= std::max<size_t>(20, n_obs / 20)) {
+            for (size_t i = 0; i < n_obs; ++i) amb_a[i] = cur_called[i] ? 0 : 1;
+        } else break;
+    }
+
+    // =========================================================================
+    // Component B: Multi-Split (31x Canonical 5-Fold Cross-Fit, 80% Train / 20% Test, 2 * median)
+    //   Exact 2-Sample Harmonic-M_eff Saddlepoint LRT with disjoint c_lo/c_hi,
+    //   collapsed Good-Turing unseen category, and 2-pass ambient refinement.
+    // =========================================================================
+    std::vector<double> pvals_b(n_obs, 1.0), qvals_b(n_obs, 1.0);
+    constexpr int N_SPLITS = 31;
+    constexpr int K_FOLDS = 5;
+    std::vector<std::vector<uint8_t>> splits(N_SPLITS, std::vector<uint8_t>(n_obs, 0));
+    std::mt19937_64 frng(mc_seed ^ 0x517cc1b727220a95ULL);
+    for (int sp_i = 0; sp_i < N_SPLITS; ++sp_i) {
+        for (size_t base = 0; base < n_obs; base += K_FOLDS) {
+            uint8_t perm[K_FOLDS];
+            for (int k = 0; k < K_FOLDS; ++k) perm[k] = static_cast<uint8_t>(k);
+            for (int k = K_FOLDS - 1; k > 0; --k) {
+                int j = static_cast<int>(frng() % static_cast<uint64_t>(k + 1));
+                std::swap(perm[k], perm[j]);
+            }
+            for (int k = 0; k < K_FOLDS && base + static_cast<size_t>(k) < n_obs; ++k) {
+                splits[sp_i][ord[base + static_cast<size_t>(k)]] = perm[k];
             }
         }
     }
-    const size_t n_cand = cand_idx.size();
-    if (n_cand < 40 || n_empty < 50 || ep_tot < 200.0) return;
 
-    std::vector<double> sp_ep(n_genes, 0.0), p_ep_nz;
-    p_ep_nz.reserve(n_genes);
-    for (uint32_t g = 0; g < n_genes; ++g) {
-        if (ep_sum[g] > 0.0) {
-            double pg = ep_sum[g] / ep_tot;
-            sp_ep[g] = std::sqrt(pg);
-            p_ep_nz.push_back(pg);
+    std::vector<uint8_t> amb_b(n_obs, 0), prev_called_b(n_obs, 0);
+    for (size_t i = 0; i < n_obs; ++i) if (u[i] <= u_med) amb_b[i] = 1;
+
+    for (int it = 0; it < 2; ++it) {
+        std::vector<std::vector<double>> pvals_all(N_SPLITS, std::vector<double>(n_obs, 1.0));
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(nt, N_SPLITS * K_FOLDS))
+        for (int task = 0; task < N_SPLITS * K_FOLDS; ++task) {
+            const int sp_i = task / K_FOLDS;
+            const int f = task % K_FOLDS;
+            const auto& fold = splits[static_cast<size_t>(sp_i)];
+            auto& pvals_sp = pvals_all[static_cast<size_t>(sp_i)];
+            {
+                std::vector<size_t> tr_idx, te_idx;
+                tr_idx.reserve(n_obs / 2 + 8);
+                te_idx.reserve(n_obs / 2 + 8);
+                for (size_t i : ord) (fold[i] == static_cast<uint8_t>(f) ? te_idx : tr_idx).push_back(i);
+            if (tr_idx.size() < 10 || te_idx.size() < 4) continue;
+
+            std::sort(tr_idx.begin(), tr_idx.end(), [&](size_t a, size_t b) {
+                if (u[a] != u[b]) return u[a] < u[b];
+                return row_hash[a] < row_hash[b];
+            });
+            size_t n_prev_tr = 0;
+            for (size_t i : tr_idx) if (prev_called_b[i]) n_prev_tr++;
+            const bool use_prev = (it > 0 && n_prev_tr >= 10);
+            const size_t hi_start = static_cast<size_t>(double(tr_idx.size()) * 0.95);
+            const double u_hi_thr = u[tr_idx[std::min(tr_idx.size() - 1, hi_start)]];
+
+            std::vector<double> c_lo(n_genes, 0.0), c_hi(n_genes, 0.0);
+            std::vector<double> tr_mol(n_genes, 0.0);
+            double n_lo_bc = 0.0, s_inv_lo = 0.0, N_hi = 0.0, tr_M = 0.0;
+            for (size_t i : tr_idx) {
+                if (u[i] <= 0.0) continue;
+                bool is_hi = use_prev ? (prev_called_b[i] != 0) : (u[i] >= u_hi_thr && u[i] > u_med);
+                bool is_lo = (amb_b[i] != 0) && !is_hi;
+                if (!is_lo && !is_hi) continue;
+                double inv_u = 1.0 / double(u[i]);
+                if (is_lo) { n_lo_bc += 1.0; s_inv_lo += inv_u; tr_M += u[i]; }
+                for (size_t k = indptr[i]; k < indptr[i + 1]; ++k) {
+                    double c = double(data[k]);
+                    uint32_t g = indices[k];
+                    if (is_lo) { c_lo[g] += c * inv_u; tr_mol[g] += data[k]; }
+                    if (is_hi) { c_hi[g] += c; N_hi += c; }
+                }
+            }
+            const double M_lo_eff = (s_inv_lo > 0.0) ? ((n_lo_bc * n_lo_bc) / s_inv_lo) : 0.0;
+            if (M_lo_eff <= 10.0 || N_hi <= 10.0) continue;
+
+            std::vector<double> w(n_genes, 0.0);
+            const double inv_n_eff = (1.0 / M_lo_eff) + (1.0 / N_hi);
+            const double pseudo = 1.0 / std::min(M_lo_eff, N_hi);
+            for (size_t g = 0; g < n_genes; ++g) {
+                if (c_lo[g] <= 0.0 && c_hi[g] <= 0.0) continue;
+                double p0 = c_lo[g] / n_lo_bc;
+                double p1 = c_hi[g] / N_hi;
+                double pbar = (M_lo_eff * p0 + N_hi * p1) / (M_lo_eff + N_hi);
+                double vg = std::max(1e-18, pbar * (1.0 - pbar) * inv_n_eff);
+                double z2 = ((p1 - p0) * (p1 - p0)) / vg;
+                w[g] = (z2 / (z2 + 1.0)) * std::log((p1 + pseudo) / (p0 + pseudo));
+            }
+
+            // Collapsed Good-Turing unseen-category log-odds (>= 0; unseen in ambient cannot be ambient-enriched)
+            double tr_n1 = 0.0;
+            double c_hi_u = 0.0;
+            for (size_t g = 0; g < n_genes; ++g) {
+                if (tr_mol[g] > 0.0 && tr_mol[g] <= 1.0 + 1e-6) tr_n1 += tr_mol[g];
+                if (c_lo[g] <= 0.0) c_hi_u += c_hi[g];
+            }
+            const double p0_u = (tr_M > 0.0 && tr_n1 > 0.0) ? std::min(1.0, tr_n1 / (tr_M + 1.0)) : 0.0;
+            const double p1_u = c_hi_u / N_hi;
+            double w_unseen = 0.0;
+            if (p0_u > 0.0 || p1_u > 0.0) {
+                double pb = (M_lo_eff * p0_u + N_hi * p1_u) / (M_lo_eff + N_hi);
+                double vu = std::max(1e-18, pb * (1.0 - pb) * inv_n_eff);
+                double z2u = ((p1_u - p0_u) * (p1_u - p0_u)) / vu;
+                w_unseen = std::max(0.0, (z2u / (z2u + 1.0)) * std::log((p1_u + pseudo) / (p0_u + pseudo)));
+            }
+
+            // Strict split-independent 1D empirical distribution of W = w_eval[G] over te_amb:
+            // w_eval depends ONLY on tr_idx (independent of te_idx!), so raw equal-barcode frequencies
+            // over te_amb give the exact unbiased 1D distribution of W with zero Good-Turing distortion.
+            // Good-Turing unseen mass te_pu is retained strictly as the 1-molecule (u_i <= 1) unseen bound.
+            std::vector<double> te_eq(n_genes, 0.0), te_mol(n_genes, 0.0);
+            double te_n_bc = 0.0, te_siu = 0.0, te_M_raw = 0.0;
+            for (size_t i : te_idx) if (amb_b[i] && u[i] > 0.0) {
+                double inv_u = 1.0 / u[i];
+                te_n_bc += 1.0;
+                te_siu += inv_u;
+                te_M_raw += u[i];
+                for (size_t k = indptr[i]; k < indptr[i + 1]; ++k) {
+                    uint32_t g = indices[k];
+                    te_eq[g] += data[k] * inv_u;
+                    te_mol[g] += data[k];
+                }
+            }
+            const double te_M_eff = (te_siu > 0.0) ? ((te_n_bc * te_n_bc) / te_siu) : 0.0;
+            if (te_M_eff < 10.0) continue;
+            double te_n1 = 0.0;
+            int64_t te_n0 = 0, te_nact = 0;
+            for (size_t g = 0; g < n_genes; ++g) if (All_raw[g] > 0.0) {
+                te_nact++;
+                if (te_mol[g] > 0.0 && te_mol[g] <= 1.0 + 1e-6) te_n1 += te_mol[g];
+                else if (te_mol[g] <= 0.0) te_n0++;
+            }
+            double te_pu = 0.0;
+            if (te_n0 > 0) {
+                if (te_n1 > 0.0) te_pu = std::min(1.0, te_n1 / (te_M_raw + 1.0));
+                else te_pu = double(te_n0) / (te_M_raw + double(std::max<int64_t>(1, te_nact)));
+            }
+
+            std::vector<double> w_eval(n_genes, w_unseen);
+            double w_max_all = w_unseen, w_max_te = -1e300;
+            for (size_t g = 0; g < n_genes; ++g) if (All_raw[g] > 0.0) {
+                if (c_lo[g] > 0.0 || c_hi[g] > 0.0) w_eval[g] = w[g];
+                if (w_eval[g] > w_max_all) w_max_all = w_eval[g];
+            }
+            std::vector<double> p_sp, w_sp;
+            p_sp.reserve(n_genes + 1);
+            w_sp.reserve(n_genes + 1);
+            const double inv_te_n = 1.0 / te_n_bc;
+            for (size_t g = 0; g < n_genes; ++g) if (te_eq[g] > 0.0) {
+                p_sp.push_back(te_eq[g] * inv_te_n);
+                w_sp.push_back(w_eval[g]);
+                if (w_eval[g] > w_max_te) w_max_te = w_eval[g];
+            }
+            if (w_max_all > w_max_te + 1e-12) {
+                const double p_lap = 1.0 / (te_M_eff + 1.0);
+                for (double& v : p_sp) v *= (1.0 - p_lap);
+                p_sp.push_back(p_lap);
+                w_sp.push_back(w_max_all);
+            }
+
+            CompExact2SampleSaddle sp;
+            sp.build(p_sp, w_sp, 1);
+
+            // Exact depth-matched split-conformal empirical ambient rank guard (zero extra constants):
+            // active at any rounded integer depth ub = llround(u) whose te_amb pool satisfies
+            // n_ref * fdr_alpha >= 1.0 (empirical resolution 1/(1+n_ref) <= fdr_alpha). Strictly
+            // conservative on pure Multinomial nulls while rejecting overdispersed real empty droplets.
+            double te_eq_w = 0.0;
+            std::unordered_map<int, std::vector<double>> amb_by_u;
+            for (size_t i : te_idx) if (amb_b[i] && u[i] > 0.0) {
+                double s = 0.0;
+                for (size_t k = indptr[i]; k < indptr[i + 1]; ++k) s += data[k] * w_eval[indices[k]];
+                double xb = s / u[i];
+                te_eq_w += xb;
+                int ub = static_cast<int>(std::llround(u[i]));
+                if (ub >= 1) amb_by_u[ub].push_back(xb);
+            }
+            for (auto& kv : amb_by_u) {
+                if (kv.second.size() > 1) std::sort(kv.second.begin(), kv.second.end());
+            }
+
+            for (size_t idx = 0; idx < te_idx.size(); ++idx) {
+                size_t i = te_idx[idx];
+                double ui = u[i];
+                if (ui <= 0.0) continue;
+                double s1 = 0.0;
+                for (size_t k = indptr[i]; k < indptr[i + 1]; ++k) {
+                    s1 += data[k] * w_eval[indices[k]];
+                }
+                double xbar_raw = s1 / ui;
+                double xbar = xbar_raw;
+                double n_loo = amb_b[i] ? (te_n_bc - 1.0) : te_n_bc;
+                double siu_loo = amb_b[i] ? (te_siu - 1.0 / ui) : te_siu;
+                double M_eff_loo = (siu_loo > 1e-12 && n_loo >= 2.0) ? ((n_loo * n_loo) / siu_loo) : 0.0;
+                if (M_eff_loo <= 1.0) continue;
+                if (amb_b[i]) {
+                    double mu_full = te_eq_w / te_n_bc;
+                    double mu_loo = (te_eq_w - xbar) / n_loo;
+                    xbar += (mu_full - mu_loo);
+                }
+                double pv = sp.sf(ui, M_eff_loo, xbar, te_pu);
+                int ub = static_cast<int>(std::llround(ui));
+                auto it_u = amb_by_u.find(ub);
+                if (it_u != amb_by_u.end()) {
+                    const auto& scv = it_u->second;
+                    size_t n_ref = amb_b[i] ? (scv.size() - 1) : scv.size();
+                    if (double(n_ref) * fdr_alpha >= 1.0) {
+                        auto lb = std::lower_bound(scv.begin(), scv.end(), xbar_raw - 1e-12);
+                        size_t ge = static_cast<size_t>(scv.end() - lb);
+                        if (amb_b[i] && ge > 0) ge--;
+                        double p_conf = double(1 + ge) / double(1 + n_ref);
+                        if (p_conf > pv) pv = p_conf;
+                    }
+                }
+                pvals_sp[i] = pv;
+            }
+            }
+        }
+        // Meinshausen-Meier-Buhlmann (2009 JASA) exact valid multi-split median aggregation: p_B = min(1, 2 * median(p_1..p_31))
+        pvals_b.assign(n_obs, 1.0);
+        #pragma omp parallel for schedule(static) num_threads(nt)
+        for (size_t i = 0; i < n_obs; ++i) {
+            double v[N_SPLITS];
+            for (int s = 0; s < N_SPLITS; ++s) v[s] = pvals_all[static_cast<size_t>(s)][i];
+            std::sort(v, v + N_SPLITS);
+            pvals_b[i] = std::min(1.0, 2.0 * v[N_SPLITS / 2]);
+        }
+        comp_bh_fdr(pvals_b, qvals_b);
+        std::vector<uint8_t> cur_called(n_obs, 0);
+        size_t n_call = 0;
+        for (size_t i = 0; i < n_obs; ++i) if (qvals_b[i] <= fdr_alpha) { cur_called[i] = 1; n_call++; }
+        if (n_call == 0 || cur_called == prev_called_b) break;
+        prev_called_b = cur_called;
+        if (n_obs - n_call >= std::max<size_t>(20, n_obs / 20)) {
+            for (size_t i = 0; i < n_obs; ++i) amb_b[i] = cur_called[i] ? 0 : 1;
+        } else break;
+    }
+
+    // Exact Bonferroni-of-2 combination under BH FDR control + smooth monotone posterior odds
+    std::vector<double> pcomb(n_obs, 1.0), qcomb(n_obs, 1.0);
+    for (size_t i = 0; i < n_obs; ++i) pcomb[i] = std::min(1.0, 2.0 * std::min(pvals_a[i], pvals_b[i]));
+    comp_bh_fdr(pcomb, qcomb);
+
+    int64_t n_called = 0;
+    for (size_t i = 0; i < n_obs; ++i) {
+        double qv = qcomb[i];
+        double pc = (fdr_alpha > 0.0) ? (fdr_alpha / (fdr_alpha + std::max(0.0, qv))) : (qv <= 0.0 ? 1.0 : 0.0);
+        if (qv <= fdr_alpha) {
+            out_is_cell[i] = 1;
+            out_p_cell[i] = static_cast<float>(std::max(0.5, pc));
+            n_called++;
+        } else {
+            out_is_cell[i] = 0;
+            out_p_cell[i] = std::min(std::nextafter(0.5f, 0.0f), static_cast<float>(pc));
         }
     }
-    if (p_ep_nz.size() < 10) return;
-
-    // 1. Exact candidate UMI totals and pooled lower-quartile reference profile p_bot
-    std::vector<double> u_cand(n_cand, 0.0);
-    std::vector<size_t> ord(n_cand);
-    double u_min = 1e18, u_max = 0.0;
-    for (size_t j = 0; j < n_cand; ++j) {
-        const size_t ci = cand_idx[j];
-        const int64_t a = qr.X_tot.indptr[ci], b = qr.X_tot.indptr[ci + 1];
-        double u = 0.0;
-        for (int64_t k = a; k < b; ++k) u += std::max(0.0, double(qr.X_tot.data[k]));
-        u_cand[j] = u;
-        ord[j] = j;
-        if (u > 0.0) { u_min = std::min(u_min, u); u_max = std::max(u_max, u); }
-    }
-    if (u_max < 5.0 || u_min > u_max) return;
-
-    std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
-        if (u_cand[a] != u_cand[b]) return u_cand[a] < u_cand[b];
-        return qr.obs_names[cand_idx[a]] < qr.obs_names[cand_idx[b]];
-    });
-    const size_t n_bot = std::max<size_t>(20, n_cand / 4);
-    std::vector<double> bot_sum(n_genes, 0.0);
-    double bot_tot = 0.0;
-    for (size_t r = 0; r < n_bot; ++r) {
-        const size_t ci = cand_idx[ord[r]];
-        const int64_t a = qr.X_tot.indptr[ci], b = qr.X_tot.indptr[ci + 1];
-        for (int64_t k = a; k < b; ++k) {
-            uint32_t g = static_cast<uint32_t>(qr.X_tot.indices[k]);
-            double v = std::max(0.0, double(qr.X_tot.data[k]));
-            if (g < n_genes && v > 0.0) { bot_sum[g] += v; bot_tot += v; }
-        }
-    }
-    if (bot_tot < 200.0) return;
-
-    std::vector<double> sp_bot(n_genes, 0.0), p_bot_nz;
-    p_bot_nz.reserve(n_genes);
-    for (uint32_t g = 0; g < n_genes; ++g) {
-        if (bot_sum[g] > 0.0) {
-            double pg = bot_sum[g] / bot_tot;
-            sp_bot[g] = std::sqrt(pg);
-            p_bot_nz.push_back(pg);
-        }
-    }
-    if (p_bot_nz.size() < 10) return;
-
-    // 2. Symmetric dual-reference depth-invariant excess Hellinger divergence h2_j = 0.5*(h2_bot + h2_ep)
-    auto h2_bot = compute_depth_invariant_h2(qr, cand_idx, u_cand, u_min, u_max, sp_bot, p_bot_nz, n_genes, n_threads);
-    auto h2_ep  = compute_depth_invariant_h2(qr, cand_idx, u_cand, u_min, u_max, sp_ep,  p_ep_nz,  n_genes, n_threads);
-    std::vector<double> h2(n_cand, 0.0), x(n_cand, 0.0);
-    for (size_t j = 0; j < n_cand; ++j) {
-        h2[j] = 0.5 * (h2_bot[j] + h2_ep[j]);
-        x[j] = std::log10(std::max(1.0, u_cand[j]));
-    }
-
-    // 3. Deterministic 2-component equal-variance diagonal Gaussian EM on (h2, log10(u))
-    auto quantile_val = [](std::vector<double> v, double q) -> double {
-        std::sort(v.begin(), v.end());
-        double pos = std::clamp(q, 0.0, 1.0) * double(v.size() - 1);
-        size_t lo = static_cast<size_t>(std::floor(pos));
-        size_t hi = std::min(v.size() - 1, lo + 1);
-        return v[lo] + (pos - double(lo)) * (v[hi] - v[lo]);
-    };
-    double mb0 = quantile_val(h2, 0.25);
-    double mb1 = std::max(mb0 + 0.02, quantile_val(h2, 0.75));
-    double mx0 = quantile_val(x, 0.25);
-    double mx1 = quantile_val(x, 0.75);
-    double mean_b = 0.0, mean_x = 0.0;
-    for (size_t j = 0; j < n_cand; ++j) { mean_b += h2[j]; mean_x += x[j]; }
-    mean_b /= double(n_cand); mean_x /= double(n_cand);
-    double var_b = 0.0, var_x = 0.0;
-    for (size_t j = 0; j < n_cand; ++j) {
-        double db = h2[j] - mean_b, dx = x[j] - mean_x;
-        var_b += db * db; var_x += dx * dx;
-    }
-    double sb = std::max(0.015, 0.5 * std::sqrt(var_b / double(n_cand)));
-    double sx = std::max(0.08, 0.5 * std::sqrt(var_x / double(n_cand)));
-    double pi1 = 0.5;
-    std::vector<double> r1(n_cand, 0.5);
-
-    for (int it = 0; it < 50; ++it) {
-        const double inv_b2 = 1.0 / std::max(1e-6, sb * sb);
-        const double inv_x2 = 1.0 / std::max(1e-4, sx * sx);
-        const double lp0 = std::log(std::max(1e-6, 1.0 - pi1));
-        const double lp1 = std::log(std::max(1e-6, pi1));
-        double w0 = 0.0, w1 = 0.0, nb0 = 0.0, nb1 = 0.0, nx0 = 0.0, nx1 = 0.0;
-        for (size_t j = 0; j < n_cand; ++j) {
-            double db0 = h2[j] - mb0, dx0 = x[j] - mx0;
-            double db1 = h2[j] - mb1, dx1 = x[j] - mx1;
-            double ll0 = lp0 - 0.5 * (db0 * db0 * inv_b2 + dx0 * dx0 * inv_x2);
-            double ll1 = lp1 - 0.5 * (db1 * db1 * inv_b2 + dx1 * dx1 * inv_x2);
-            double p1j = 1.0 / (1.0 + std::exp(std::clamp(ll0 - ll1, -50.0, 50.0)));
-            double p0j = 1.0 - p1j;
-            r1[j] = p1j;
-            w0 += p0j; w1 += p1j;
-            nb0 += p0j * h2[j]; nb1 += p1j * h2[j];
-            nx0 += p0j * x[j];  nx1 += p1j * x[j];
-        }
-        w0 = std::max(1e-6, w0); w1 = std::max(1e-6, w1);
-        pi1 = std::clamp(w1 / double(n_cand), 1e-4, 1.0 - 1e-4);
-        double mb0_n = nb0 / w0, mb1_n = nb1 / w1;
-        double mx0_n = nx0 / w0, mx1_n = nx1 / w1;
-        if (mb0_n > mb1_n) {
-            std::swap(mb0_n, mb1_n);
-            std::swap(mx0_n, mx1_n);
-            pi1 = 1.0 - pi1;
-            for (size_t j = 0; j < n_cand; ++j) r1[j] = 1.0 - r1[j];
-        }
-        const double delta = std::abs(mb0_n - mb0) + std::abs(mb1_n - mb1)
-                           + std::abs(mx0_n - mx0) + std::abs(mx1_n - mx1);
-        mb0 = mb0_n; mb1 = mb1_n; mx0 = mx0_n; mx1 = mx1_n;
-        double vb = 0.0, vx = 0.0;
-        for (size_t j = 0; j < n_cand; ++j) {
-            double p1j = r1[j], p0j = 1.0 - p1j;
-            double db0 = h2[j] - mb0, db1 = h2[j] - mb1;
-            double dx0 = x[j] - mx0,  dx1 = x[j] - mx1;
-            vb += p0j * db0 * db0 + p1j * db1 * db1;
-            vx += p0j * dx0 * dx0 + p1j * dx1 * dx1;
-        }
-        sb = std::max(0.012, std::sqrt(std::max(1e-6, vb / double(n_cand))));
-        sx = std::max(0.08,  std::sqrt(std::max(1e-4, vx / double(n_cand))));
-        if (delta < 1e-6) break;
-    }
-
-    // 4. Strictly dimensionless first-order ambient-plateau contrast weight w_amb in [0, 1]
-    const double rho = mb0 / std::max(1e-6, mb1);
-    const double d_bc = std::max(0.0, (mb1 - mb0) / sb);
-    const double d_x = std::max(0.0, (mx1 - mx0) / sx);
-    const double c_ratio = std::max(0.0, (1.0 - rho) / (1.0 + rho));
-    const double w_amb = c_ratio
-                       * (1.0 - std::exp(-0.5 * d_x * d_x))
-                       * (1.0 - std::exp(-0.125 * d_bc * d_bc));
-
-    int64_t new_called = 0;
-    for (size_t j = 0; j < n_cand; ++j) {
-        const size_t ci = cand_idx[j];
-        const double p_non_soup = 1.0 - (1.0 - r1[j]) * w_amb;
-        const double p_new = std::min(double(qr.obs_p_cell[ci]), p_non_soup);
-        qr.obs_p_cell[ci] = static_cast<float>(p_new);
-        qr.obs_is_cell[ci] = (p_new >= 0.5) ? 1 : 0;
-        new_called += qr.obs_is_cell[ci];
-    }
-    qr.n_cells_called = new_called;
+    return n_called;
 }
 
 static inline QuantResult run_native_quantification(
@@ -2071,6 +2727,7 @@ static inline QuantResult run_native_quantification(
 
     // 4b. Top-down acyclic cavity inversion for directional edit-1 UMI saturation
     //     using per-position deduplicated M_eff and empirical single-molecule PCR PMF.
+    const std::vector<float> x_tot_presat = qr.X_tot.data;
     if (apply_renyi2 && has_umi && n_cells > 0) {
         ThreadUmiStats gstat;
         for (const auto& ts : tls_ustats) {
@@ -2150,79 +2807,19 @@ static inline QuantResult run_native_quantification(
 
     // 5. Output row order is deterministic (content-hashed shard order, sorted lexicographically within each shard).
 
-    // 6. Strictly Scale-Invariant Zipf-Critical Log-Rank Inflection Cell Caller:
-    //    On y(t) = log10(max(1, u(10^t))) vs t = log10(rank), -dy/dt = 1.0 is the Zipf integrability boundary
-    //    where local molecule flux r * u(r) transitions from rising (cell/ambient plateau) to falling.
-    //    Every cliff with -dy/dt > 1.0 is scored by a single dimensionless, strictly scale-invariant functional:
-    //      score = slope * ((y_mid - y_min) / (y_max - y_min))^2
-    //    which smoothly prioritizes the upper cell-to-ambient cliff over a terminal ambient-to-dust cliff with
-    //    zero absolute UMI cutoffs and zero multi-tier fallback ladders.
-    qr.obs_p_cell.assign(n_cells, 1.0f);
-    qr.obs_is_cell.assign(n_cells, 1);
-    qr.n_cells_called = static_cast<int64_t>(n_cells);
-    if (n_cells >= 20) {
-        std::vector<double> u_desc(n_cells);
-        for (size_t i = 0; i < n_cells; ++i) u_desc[i] = std::max(1.0, double(qr.obs_umis[i]));
-        std::sort(u_desc.begin(), u_desc.end(), std::greater<double>());
-        const size_t r_min = std::min<size_t>(10, n_cells - 1);
-        const double t_lo = std::log10(double(r_min));
-        const double t_hi = std::log10(double(n_cells));
-        if (t_hi > t_lo + 0.05) {
-            constexpr int G = 200;
-            double tg[G], yg[G], ysm[G], sl[G];
-            for (int i = 0; i < G; ++i) {
-                tg[i] = t_lo + (t_hi - t_lo) * double(i) / double(G - 1);
-                size_t ridx = std::min<size_t>(n_cells - 1, static_cast<size_t>(std::max(0.0, std::round(std::pow(10.0, tg[i])) - 1.0)));
-                yg[i] = std::log10(u_desc[ridx]);
-            }
-            constexpr int R = 12;
-            double kern[2 * R + 1], ksum = 0.0;
-            for (int k = -R; k <= R; ++k) { kern[k + R] = std::exp(-0.5 * (double(k) / 4.0) * (double(k) / 4.0)); ksum += kern[k + R]; }
-            for (int k = 0; k <= 2 * R; ++k) kern[k] /= ksum;
-            for (int i = 0; i < G; ++i) {
-                double acc_y = 0.0;
-                for (int k = -R; k <= R; ++k) {
-                    int j = std::clamp(i + k, 0, G - 1);
-                    acc_y += yg[j] * kern[k + R];
-                }
-                ysm[i] = acc_y;
-            }
-            const double dt = (t_hi - t_lo) / double(G - 1);
-            for (int i = 0; i < G; ++i) {
-                int i0 = std::max(0, i - 1), i1 = std::min(G - 1, i + 1);
-                sl[i] = -(ysm[i1] - ysm[i0]) / (double(i1 - i0) * dt);
-            }
-            const double y_max = ysm[0], y_min = ysm[G - 1];
-            const double y_span = std::max(0.1, y_max - y_min);
-            double best_sc = -1.0, best_y = 0.0, best_w = 0.1;
-            for (int i = 2; i < G - 2; ++i) {
-                if (sl[i] > sl[i - 1] && sl[i] >= sl[i + 1] && sl[i] > 1.0) {
-                    int jl = i, jr = i;
-                    while (jl > 0 && sl[jl] > 0.5) jl--;
-                    while (jr < G - 1 && sl[jr] > 0.5) jr++;
-                    double rel_mid = std::clamp((ysm[i] - y_min) / y_span, 0.0, 1.0);
-                    double sc = sl[i] * rel_mid * rel_mid;
-                    if (sc > best_sc) {
-                        best_sc = sc;
-                        best_y = ysm[i];
-                        best_w = std::max(0.05, 0.25 * std::max(0.05, ysm[jl] - ysm[jr]));
-                    }
-                }
-            }
-            if (best_sc > 0.0) {
-                int64_t nc = 0;
-                for (size_t i = 0; i < n_cells; ++i) {
-                    double xi = std::log10(std::max(1.0, double(qr.obs_umis[i])));
-                    double p = 1.0 / (1.0 + std::exp(std::clamp((best_y - xi) / best_w, -50.0, 50.0)));
-                    qr.obs_p_cell[i] = static_cast<float>(p);
-                    qr.obs_is_cell[i] = (p >= 0.5) ? 1 : 0;
-                    nc += qr.obs_is_cell[i];
-                }
-                qr.n_cells_called = nc;
-                refine_p_cell_ambient_bhatt(qr, n_genes, nt);
-            }
-        }
+    // 6. Compositional Ambient-Profile Cell Caller (2-sample G-test + 31x5-fold Saddlepoint/Conformal LRT, BH FDR = 0.01; legacy C ABI name call_cells_dm_gtest_csr)
+    std::vector<uint64_t> bc_hashes(n_cells, 0ULL);
+    for (size_t i = 0; i < n_cells; ++i) {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char ch : qr.obs_names[i]) { h ^= uint64_t(ch); h *= 1099511628211ULL; }
+        bc_hashes[i] = h;
     }
+    qr.n_cells_called = call_cells_dm_gtest_csr(
+        n_cells, n_genes,
+        qr.X_tot.indptr.data(), qr.X_tot.indices.data(), x_tot_presat.data(),
+        qr.obs_p_cell, qr.obs_is_cell, nt, 0.01, 2048, 42ULL,
+        n_cells ? bc_hashes.data() : nullptr
+    );
 
     qr.quant_sec = omp_get_wtime() - t0;
     return qr;

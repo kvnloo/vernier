@@ -103,9 +103,9 @@ def main(argv=None) -> int:
         from .chemistry import UnresolvedChemistryError, infer_chemistry
         from .pipeline import Vernier
         from .seqspec_io import export_seqspec
-        idx = Vernier.load_index(args.index).index if args.index else None
+        v_inst = Vernier.load_index(args.index) if args.index else None
         try:
-            spec = infer_chemistry(args.fastqs, native_index=idx)
+            spec = v_inst.detect_chemistry(args.fastqs[0] if len(args.fastqs) == 1 else args.fastqs) if v_inst is not None else infer_chemistry(args.fastqs, native_index=None)
         except UnresolvedChemistryError as exc:
             print(json.dumps({"status": exc.status, "exit_code": exc.exit_code, "error": str(exc), **exc.diagnostics}, indent=2))
             return int(exc.exit_code)

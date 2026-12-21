@@ -1,6 +1,26 @@
 # Changelog
 
-All notable changes to VERNIER. Numbers come from the README, release notes, and [`benchmarks/numbers.json`](benchmarks/numbers.json).
+All notable changes to VERNIER. Historical v0.4.x–v0.5.1 numbers come from [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.5.2+ deltas come from the release verification tables and release notes.
+
+## v0.6.0 (2026-12-20)
+
+### Added
+- **Zero-knee compositional cell caller (`call_cells_dm_gtest_csr`):** Replaces the 0.5.x depth-threshold caller with a two-component compositional test (Kiefer-Wolfowitz NPMLE 2-sample G-test with `n_mc = 2048` plus a 31-split 5-fold cross-fitted saddlepoint LRT with a depth-matched split-conformal guard at `n_ref * fdr_alpha >= 1.0`, BH FDR 0.01) running directly on continuous EM molecule counts.
+- **Exact ONT direct-RNA uracil (`U`/`u`) support:** Native `U`/`u` encoding identical to `T`/`t` across alignment, `MinHashPilot::canon_seq_hash`, poly-T/U scanning, quantification, and chemistry inference (0 alignment diffs and 0.0 max count diff across 15,000 real `ERR12185721` reads).
+- **Derived Smart-seq3 5'-prefix length:** Replaces the hardcoded 8-bp 5'-prefix window with `k_p5 = ceil(log4(N))` (open non-derived constant inventory is now 11: 4 from 0.5.2 plus 7 caller constants (`u_med` 0.5, `hi_start` 0.95, `it < 2`, `pseudo` 1.0, shrinkage `z2/(z2+1.0)`, conformal gate `n_ref*alpha>=1`, and `K_FOLDS=5`); `w_amb` and the 8-bp prefix window removed).
+- **Direct Python caller warning & clean-venv test hygiene:** `call_cells_dm_gtest_native(..., obs_names=None)` emits a `UserWarning` when barcode names are omitted (the pipeline always supplies barcode hashes); fixed `PYTHONPATH` shadowing in `tests/test_probe.py` and `tests/test_sra_and_shards.py`.
+
+### Verified Benchmarks (0.5.2 -> 0.6.0)
+- **VER5 binary compatibility (zero rebuild required):** `v0.6.0` loads `v0.5.2`-built GRCh38 `VER5` `.vidx` files (3,148,102,132 bytes) with zero warnings and yields 0.0 `max_abs_diff_X`, 0.0 `max_abs_diff_p_cell`, and 0 called-cell symmetric difference on 2M PBMC (1,055 vs. 1,055).
+- **Frozen open + null suite (`eval/vernier --mode full`, 13 of 13 nulls clean):**
+  - Depth-gradient null: 4,846 -> 0 (of 4,996); shuffled real-depth Poisson: 211 -> 0 (of 4,355); constant-density Poisson disk-spill (500 / 2,000 / 6,000): 488 / 2,000 / 6,000 -> 0 / 0 / 0 (`max_diff = 0.0`).
+  - 10x open barcode Jaccard vs. STARsolo: mouse pancreas E14.5 0.8979 -> 0.9278, E15.5 0.9079 -> 0.9234, Multiome GEX `SRR16976508` 0.6963 -> 0.7107, `cb_10xv2_5cl` 0.9417 -> 0.9332.
+  - Non-10x recall vs. Jaccard trade (mean 7-dataset Jaccard 0.6825 -> 0.5997): 100.0% STARsolo recall on `cb_dropseq_mix` (1,305 of 1,305, plus 16,835 lower-UMI cellular-profile beads with median 184 UMI, median per-UMI cellular log-likelihood +0.1635 vs. +0.0314 ambient, median spliced fraction 0.4054 vs. 0.4280 STARsolo, Jaccard 0.1992 -> 0.0719), `cb_celseq2_5cl` (196 of 196, Jaccard 0.5833 -> 0.3475), and `cb_sortseq_mix` (179 of 179, Jaccard 0.5508 -> 0.2832).
+- **Full multi-lane 10x, thinning, plates, and adversarial nulls (all measured on both 0.5.2 and 0.6.0):**
+  - Multi-lane `pbmc_1k_v2`: 1,021 -> 1,260 (100% kept; 13 at <=10 UMI, 5 at <=5 UMI); multi-lane `pbmc_1k_v3`: 1,218 -> 1,337 (100% kept; 10 at <=10 UMI, 8 at <=5 UMI); single-lane `pbmcv2_full`: 2 at <=5 UMI; `pbmc5p_full` & `pbmc5p_500k`: 0 at <=10 UMI; `flex_full`: 4,096 -> 8,479 (3,584 of 4,096 kept, 512 dropped with median 675 UMI, 2,203 calls <100 UMI, 39 at <=10 UMI / 31 at <=5 UMI on single-seed pipeline run, 40–99 (median 68) / 35–94 (median 62) across 5 seeds; split-conformal guard has no effect on Flex).
+  - Pure compositional trade on low-depth PBMC & pre-filtered matrices: 2M PBMC drops 174 of 1,228 real small lymphocytes (1,054 kept + 1 new = 1,055); binomial thinning at 60/40/20/10/5% recalls 787 / 476 / 326 / 91 (range 9–228 across thinning draws) / 8 of 1,228 (0.5.2: 1,224 / 1,205 / 1,206 / 1,188 / 1,182); cells-only calls 781 of 1,228 (0.5.2: 1,157); homogeneous 1-cell-line 384-well plate calls 0 of 384 (0.5.2: 384).
+  - Adversarial nulls: 13 dominant-plus-flat & crossed depth-by-dominant families (260 draws) drop from 260 of 260 failing in 0.5.2 (54,907 FPs) to 0 of 260 in 0.6.0; constant-density Poisson (n = 20,000) drops from 20,000 to 0; rare 100-UMI cells beside 5,000-UMI cells jump from 0.0% to 100.0% recall; 5-seed union flip share is 1.96% (2M PBMC), 2.68% (Flex), 0.41% (500k 5'), 3.40% (800k), 5.42% (1.2M), and 29.6% (400k).
+- **Timing & memory (3x interleaved, 32 threads):** 2M PBMC quant 1.018 -> 1.958 s, map 5.25 -> 5.25 s, e2e 11.81 -> 12.98 s, peak RSS 3.485 -> 3.586 GiB; Flex `SRR35596074` quant 2.211 -> 3.221 s, map 24.60 -> 24.61 s, e2e 48.67 -> 51.85 s, peak RSS 6.265 -> 6.257 GiB (`max |dX| == 0.0` across all 18 real libraries).
 
 ## 0.5.2 (2026-12-20)
 
@@ -9,6 +29,29 @@ All notable changes to VERNIER. Numbers come from the README, release notes, and
 - **Exonic strand voting & deduplicated pilot (`vernier_capi.cpp`):** Deduplicates pilot sampling by `(cb, umi, canonical_seq)` and votes on spliced/exonic alignments first (`>= 0.80` majority and two-sided Binomial `alpha = 1e-3` over `>= 20` votes), eliminating unstranded fallback on high-intronic 10x libraries (`tenx_multiome_pbmc_3k_gex` and `tenx_pbmc_10k_v31` both call strand 1) while preserving unstranded calling (`0`) on 60–80% partly-stranded and unstranded libraries.
 - **Uniform-quality safeguard, TSan-clean `.sra` & FIFO streaming, and speed recovery (`vernier_capi.cpp`, `vernier_core.hpp`):** Detects zero-variance technical-read quality streams single-threaded before parallel mapping on regular files, POSIX FIFOs (0 initial read drop), and `.sra` archives (zero OpenMP data race), emitting a `UserWarning` and `umi_qual_uniform: true` (`Q30 == Q10 == Q3`). Adds an 8-bp RC table, incremental syncmer RC tracking, 0-mismatch `banded_end_extend`, `n_present < 2` bridge early exit, symmetric equivalence-class de-novo cap (`<= 4` tied chains), and exception-safe 2-thread parallel R1/R2 gzip pilot pre-pass — cutting 2M PBMC same-host 3× median mapping time 10.4% (6.43 s to 5.76 s; end-to-end 10.62 s to 12.73 s; single-run gzipped open-pack wall times 173.7–219.6 s vs. 164.9–184.4 s across cloud hosts).
 - **Disclosed tradeoffs & open constant count (6 open):** GRCh38 build median wall time 63.18 s to 74.17 s (+10.99 s), index disk 2.958 to 3.148 GB SI (+190 MB; 2.755 to 2.932 GiB), PBMC 2M peak RSS 3.31 to 3.49 GB (+180 MB), Multiome GEX `SRR16976508` peak RSS 3,655.9 to 4,241.0 MB (+585 MB); across 15 alternate Eulerian decoy-shuffle seed pairs on 2M PBMC, v0.5.1 has 0/1,088,884 flips and v0.5.2 has 0 on 14 pairs and 1/1,088,857 (9.18e-7, +1.0) on pair (17175, 309449); simulated ONT 5%/10% splice F1 96.86%/93.04% to 96.52%/92.50% (HiFi 1% rose 97.29% to 99.30%, real ONT spliced reads rose +6,049 to 461,773, real ONT wall 42.66 s to 53.40 s, novel short-read splice F1 rose +2.22 pp to 95.83%); simulated 15-bp overhang recall 100.0% to 99.0% (-1/100 read); strict intergenic Alu false gene capture 16.43% to 21.19% (total intergenic 5.05% to 5.52%, L1 halved 2.34% to 1.33%). Cell caller remains unchanged from v0.5.0–v0.5.1 (scheduled for v0.6.0). Open non-derived constants remaining: 6 (Stage-6b EM contrast, 8-bp 5'-prefix window, pooled repeat cap 256, UMI Phred cutoff 0.35, `unused_self < 0.5`, and `strand >= 0.80`).
+
+
+- Remaining archive chemistries: blind PacBio MAS-Seq (`SRR33666354`) and ONT 10x cDNA (`SRR14739216`) exit cleanly with code 3; staggered sci-RNA-seq3 (1-bp stagger at bases 23–24) and multi-part PIP-seq (`SRR24482193`) remain unsupported in v0.5.2/v0.6.0.
+
+### v0.5.2 vs. v0.5.1 Verification Summary
+
+| Benchmark | v0.5.1 | v0.5.2 |
+|---|---:|---:|
+| Frozen open pack blind layouts exact | 3 / 7 | 7 / 7 |
+| Frozen open pack mean barcode Jaccard | 0.3928 | 0.6825 |
+| CellBench 10x v2 wall time (16t) | 164.9 s | 173.7 s |
+| Soneson pancreas E15.5 wall time (16t) | 184.4 s | 219.5 s |
+| Multiome GEX `SRR16976508` wall time / UMI r | 145.2 s / — | 176.0 s / 0.9991 |
+| FASTA contig-order shuffle pseudobulk r / max diff | 0.8553 / 6.000 | 1.0000 / 0.000 |
+| RC cDNA barcode Jaccard | 0.9972 | 1.0000 |
+| GRCh38 chr22 mirror differing entries (7,387 reads) | 119 | 0 |
+| Full GRCh38 reversed-contig perm diffs (2M PBMC) | 191,787 | 0 |
+| GRCh38 build median wall / disk (32t) | 63.18 s / 2.958 GB | 74.17 s / 3.148 GB |
+| 2M PBMC map median wall / gene-assigned (32t) | 6.43 s / 1,680,744 | 5.76 s / 1,699,826 |
+| Short-read annotated / novel / microexon splice F1 | 97.81% / 93.61% / 98.18% | 98.57% / 95.83% / 99.50% |
+| Long-read HiFi 1% / ONT 5% / ONT 10% splice F1 | 97.29% / 96.86% / 93.04% | 99.30% / 96.52% / 92.50% |
+| Real ONT direct RNA mapped / spliced (656,225 reads) | 93.17% / 455,724 | 93.19% / 461,773 |
+| Decoys / poly-A false positives | 0 / 0 | 0 / 0 |
 
 ## 0.5.1 (2026-12-20)
 

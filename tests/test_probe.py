@@ -325,7 +325,8 @@ def test_probe_cli_stdin_pipe_exit_codes_and_optional_species(tmp_path: Path, mo
 
     # CLI stdin pipe `-` (gzipped stream piped directly to stdin in a single pass!)
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    if "site-packages" not in str(Path(__import__("vernier").__file__).resolve()):
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     proc = subprocess.run(
         [sys.executable, "-m", "vernier.cli", "probe", "-", "--json", "--max-reads", "150"],
         input=p2.read_bytes(),

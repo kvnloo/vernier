@@ -4,20 +4,20 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.5.2** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.6.0** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
 *Explainer film (4:30, 1080p60) — recorded on v0.4.0 (prior to the 2.9–3.8× CPU speedup and unique 1-edit whitelist matching in v0.4.1–v0.4.2). Full 1080p60 master MP4 is attached to the [v0.4.2 release](https://github.com/openevidence/vernier/releases/tag/v0.4.2).*
 
-## Known limitations (0.5.2)
+## Known limitations (0.6.0)
 
-- **Breaking change — index format bump (`VER5`):** Indexes built with v0.5.1 (`VER4`) or earlier are rejected on load with an actionable error. Rebuild existing indexes once with `vernier index`.
-- **Cell caller false positives on structureless nulls:** The v0.5.x cell caller is unchanged from v0.5.0–v0.5.1. It still over-calls smooth depth gradients (4,846 of 4,996 vs. STARsolo 2,959 of 4,991) and constant-density Poisson nulls (488/500, 2,000/2,000, 6,000/6,000). Use the unfiltered count matrix directly until v0.6.0's compositional caller ships.
-- **Wrong-species cross-mapping:** Between human and mouse (100k reads), v0.5.2 maps 21,581 human-on-mouse and 45,747 mouse-on-human EM UMIs (slightly below v0.5.1's 21,807 and 46,479, which were 2.07×–3.21× above STARsolo EM; `est_err_rate` is 0.089–0.105 vs. 0.008 same-species).
-- **Residual full-genome mirror differences:** Full GRCh38 contig reversal (0/1,088,884) and chr22 mirror (0/5,836) are exact. Full-GRCh38 mirroring leaves small tie-break residuals on 2M PBMC 3' (258/1,088,929 > 1e-4), 2M PBMC 5' (39/874,603 > 1e-4), and 15k ONT (0 unmapped, 7 chrom, 8 gene diffs).
-- **Remaining archive chemistries:** Blind PacBio MAS-Seq (`SRR33666354`) and ONT 10x cDNA (`SRR14739216`) now exit cleanly with code 3 instead of writing a 1-cell pseudobulk matrix or crashing (use `--allow-unbarcoded` for bulk long reads). Staggered sci-RNA-seq3 (1-bp stagger at bases 23–24) and multi-part PIP-seq (`SRR24482193`) are queued for v0.5.3.
-- **Intergenic Alu repeat tradeoff:** Pooled drop-all repeat filtering (cap 256) cuts chr1 repeat bias 6.9× and halves intergenic L1 false gene capture (2.34% to 1.33%), while raising strict intergenic Alu false gene capture from 16.43% to 21.19% (total intergenic 5.05% to 5.52% across 125,703 reads) via flanking seeds hitting intronic Alus.
+- **Compositional calling vs. depth filtering:** Without a depth knee, 0.6.0 drops 174 of 1,228 real small lymphocytes on 2M PBMC (1,054 kept + 1 new = 1,055; cosine 0.966 to soup) and reduces thinned-PBMC recall (787/476/326/8 at 60/40/20/5%; 10% varies 9–228 across draws, 91 on our seed). All barcodes stay in the unfiltered matrix with `p_cell` (`alpha / (alpha + q)`) and UMIs.
+- **Pre-filtered matrices and single-line plates:** On pre-filtered PBMC cells alone, 0.6.0 calls 781 of 1,228; on a homogeneous one-cell-line 384-well plate with zero empties (identical to constant-density Poisson), it calls 0 of 384. Use the unfiltered matrix directly on pre-filtered or single-line plates.
+- **10x Flex and non-10x protocols:** On Flex (`SRR35596074`), 0.6.0 calls 8,479 vs. 4,096 in 0.5.2 but drops 512 of 4,096 (median 675 UMI) and adds 2,203 calls under 100 UMIs (39 at <=10 UMI; 40–99 across 5 seeds, median 68; guard has no effect there). Drop-seq (100% recall + 16,835 lower-UMI beads, Jaccard 0.0719) and 8-bp plates lower mean open Jaccard from 0.6825 to 0.5997.
+- **Residual low-UMI calls and seed flips:** The split-conformal guard cuts <=10-UMI calls to 13 on multi-lane PBMC v2 (5 <=5 UMI) and 10 on PBMC v3 (8 <=5 UMI); remaining <=10-UMI calls (and 6–10-UMI single-gene bursts) come from Component A's gamma tail. Five-seed union flip share is 1.96% (2M PBMC), 2.68% (Flex), 0.41% (500k 5'), and 29.6% (8/27) on 400k PBMC.
+- **No-UMI paired-end and prefix bias:** Blind paired-end mapping exits 3 when `umi_len == 0` to block scATAC-seq (pass `--allow-unbarcoded` for rare no-UMI Smart-seq2 like `SRR15905905`). Sampling the first 2,000 reads in the non-RNA guard can also exit 3 on `null_coordsorted_prefix_bias`.
+- **Direct API, cross-species mapping, and open constants:** `call_cells_dm_gtest_native` expects raw counts (not log-normalized or binarized) and warns on `obs_names=None`. Wrong-species cross-mapping remains above STARsolo EM, full-GRCh38 mirroring leaves minor tie-break residuals, and 11 non-derived constants remain open (see `CHANGELOG.md`).
 
 ## Why VERNIER?
 
@@ -26,6 +26,13 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 74.2 s (32 cores) into 3.15 GB (SI) on disk, with 4.5×–8.2× lower peak RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.6.0
+
+- **Zero-knee compositional cell caller (VER5-compatible, no rebuild):** Replaces the 0.5.x depth-knee caller with a two-component compositional test (NPMLE 2-sample G-test plus 31×5-fold saddlepoint LRT with depth-matched split-conformal guard, BH FDR 0.01) on continuous EM counts.
+- **Zero false calls on structureless and depth-gradient nulls:** Drops depth-gradient false calls from 4,846 to 0 (of 4,996), shuffled real-depth Poisson from 211 to 0, constant-density Poisson (500–20,000 barcodes) to 0, and 13 dominant/crossed families from 260/260 failing draws to 0/260.
+- **Higher 10x Jaccard and rare low-UMI recall:** Improves STARsolo Jaccard on mouse pancreas E14.5 (0.8979 to 0.9278), E15.5 (0.9079 to 0.9234), and Multiome GEX `SRR16976508` (0.6963 to 0.7107), recalls 100% of STARsolo cells on Drop-seq/plates, and lifts rare 100-UMI recall beside 5,000-UMI cells from 0% to 100%.
+- **VER5 binary compatibility and exact ONT uracil support:** Existing 0.5.2 VER5 `.vidx` files load with zero warnings and give 0.0 count and `p_cell` diff on 2M PBMC. Native `U`/`u` matches `T`/`t` with 0 diffs across 15,000 real ONT reads (`ERR12185721`), and Smart-seq3 prefix uses `ceil(log4(N))`.
 
 ## What's new in v0.5.2
 
@@ -128,37 +135,42 @@ vernier merge --index grch38.vidx -o counts.h5ad --threads 32 s0.vsh s1.vsh
 
 ## Benchmarks
 
-### v0.5.2 vs. v0.5.1 Verification Summary
+### v0.6.0 vs. v0.5.2 Verification Summary
 
-Measured on 32-core Linux hosts (16 threads on the 7-dataset open evaluation pack; same-host 3× interleaved at 32 threads for GRCh38 build and 2M PBMC, SI GB):
+Measured on 32-core Linux hosts (16 threads on the 7-dataset open evaluation pack; same-host 3× interleaved at 32 threads for 2M PBMC and Flex, GiB; full 0.5.2 vs. 0.5.1 table preserved in `CHANGELOG.md`):
 
-| Benchmark | v0.5.1 | v0.5.2 |
+| Benchmark | v0.5.2 | v0.6.0 |
 |---|---:|---:|
-| Frozen open pack blind layouts exact | 3 / 7 | 7 / 7 |
-| Frozen open pack mean barcode Jaccard | 0.3928 | 0.6825 |
-| CellBench 10x v2 wall time (16t) | 164.9 s | 173.7 s |
-| Soneson pancreas E15.5 wall time (16t) | 184.4 s | 219.5 s |
-| Multiome GEX `SRR16976508` wall time / UMI r | 145.2 s / — | 176.0 s / 0.9991 |
-| FASTA contig-order shuffle pseudobulk r / max diff | 0.8553 / 6.000 | 1.0000 / 0.000 |
-| RC cDNA barcode Jaccard | 0.9972 | 1.0000 |
-| GRCh38 chr22 mirror differing entries (7,387 reads) | 119 | 0 |
-| Full GRCh38 reversed-contig perm diffs (2M PBMC) | 191,787 | 0 |
-| GRCh38 build median wall / disk (32t) | 63.18 s / 2.958 GB | 74.17 s / 3.148 GB |
-| 2M PBMC map median wall / gene-assigned (32t) | 6.43 s / 1,680,744 | 5.76 s / 1,699,826 |
-| Short-read annotated / novel / microexon splice F1 | 97.81% / 93.61% / 98.18% | 98.57% / 95.83% / 99.50% |
-| Long-read HiFi 1% / ONT 5% / ONT 10% splice F1 | 97.29% / 96.86% / 93.04% | 99.30% / 96.52% / 92.50% |
-| Real ONT direct RNA mapped / spliced (656,225 reads) | 93.17% / 455,724 | 93.19% / 461,773 |
-| Decoys / poly-A false positives | 0 / 0 | 0 / 0 |
+| Frozen open pack blind layouts exact | 7 / 7 | 7 / 7 |
+| Frozen open pack mean barcode Jaccard | 0.6825 | 0.5997 |
+| Mouse pancreas E14.5 barcode Jaccard (16t) | 0.8979 | 0.9278 |
+| Mouse pancreas E15.5 barcode Jaccard (16t) | 0.9079 | 0.9234 |
+| Multiome GEX (`SRR16976508`) Jaccard / wall (16t) | 0.6963 / 176.0 s | 0.7107 / 194.0 s |
+| CellBench 10x v2 Jaccard / wall (16t) | 0.9417 / 173.7 s | 0.9332 / 198.4 s |
+| Drop-seq (`cb_dropseq_mix`) STARsolo recall / Jaccard | 19.9% / 0.1992 | 100.0% / 0.0719 |
+| Depth-gradient ambient null false calls (of 4,996) | 4,846 | 0 |
+| Shuffled real-depth Poisson null false calls (of 4,355) | 211 | 0 |
+| Constant-density Poisson nulls (500 / 2,000 / 6,000 / 20,000) | 488 / 2,000 / 6,000 / 20,000 | 0 / 0 / 0 / 0 |
+| Dominant-plus-flat & crossed depth×dominant (13 families × 20) | 260 / 260 draws | 0 / 260 draws |
+| Multi-lane PBMC v2 / v3 called (<=10 UMI) | 1,021 (0) / 1,218 (0) | 1,260 (13) / 1,337 (10) |
+| Rare 100-UMI cells beside 5,000-UMI cells recall | 0.0% | 100.0% |
+| ONT direct-RNA 15k reads (`ERR12185721`) U vs. T diffs | — | 0 align / 0.0 max diff |
+| `VER5` cross-version parity (`v0.5.2` `.vidx` in `v0.6.0`, 2M PBMC) | — | 0.0 max diff / 0 flips |
+| FASTA contig-order shuffle / RC cDNA Jaccard | 1.0000 / 1.0000 | 1.0000 / 1.0000 |
+| 2M PBMC quant / map / e2e median (32t) | 1.018 s / 5.25 s / 11.81 s | 1.958 s / 5.25 s / 12.98 s |
+| 2M PBMC peak RSS (32t, GiB) | 3.485 GiB | 3.586 GiB |
+| 10x Flex (`SRR35596074`) quant / map / peak RSS (32t) | 2.211 s / 24.60 s / 6.265 GiB | 3.221 s / 24.61 s / 6.257 GiB |
+| 5-seed called-cell union flip share (2M PBMC / Flex / 500k 5' / 400k) | 0.0% / 0.0% / 0.0% / 0.0% | 1.96% / 2.68% / 0.41% / 29.6% |
 
 ### Independent Open Benchmark (v0.5.1, 13 Unseen Real Datasets)
 
-On 13 unseen real-data open benchmarks (containing 2 Multiome GEX libraries and no 5' library; measured on `vernier-sc==0.5.1`), blind chemistry detection succeeded on **7 of 13** datasets (all standard 10x 3' v2/v3/v3.1, barnyard, and 1 of 2 Multiome GEX) and failed on **6 of 13** (4 of 6 blind-chemistry failures resolved in v0.5.2; see Known limitations and the v0.5.2 table above):
+On 13 unseen real-data open benchmarks (containing 2 Multiome GEX libraries and no 5' library; measured on `vernier-sc==0.5.1`), blind chemistry detection succeeded on **7 of 13** datasets (all standard 10x 3' v2/v3/v3.1, barnyard, and 1 of 2 Multiome GEX) and failed on **6 of 13** (4 of 6 blind-chemistry failures resolved in v0.5.2; see Known limitations and the v0.5.2 table in CHANGELOG.md):
 
 - **Memory & accuracy on the 7 succeeding datasets:** Peak RAM is **4.5× to 8.2× lower** than STARsolo 2.7.11b (3.66 to 9.10 GB vs. 27.57 to 57.51 GB; **7 of 7 wins**). Barcode Jaccard is 89.9% to 98.5% (96.8% to 100.0% recall), per-cell UMI Pearson is 0.988 to 0.999, float64 layer conservation holds within float32 storage ULP (1.34e-5 to 9.77e-4), and barnyard singlet purity is 99.59% vs. 99.45% (collision rate 0.099% [1 of 1,013] vs. 0.482% [5 of 1,038]). All-gene pseudobulk log1p Pearson vs. STARsolo GeneFull is 0.833 to 0.885 (0.897 to 0.960 on STAR-expressed genes).
 - **Speed vs. STARsolo (6 cleanly measured succeeding runs, 16 threads):** **3 wins, 1 tie, 2 losses** — faster on barnyard (316 s vs. 404 s) and Soneson pancreas (186–187 s vs. 197–208 s); tied on PBMC 10k v3.1 (2,263 s vs. 2,318 s); slower on CellBench 10x v2 (164 s vs. 152 s) and Multiome 3k GEX (1,010 s vs. 729 s). PBMC 5k v3 took 2,418 s while STARsolo finished GeneFull+Gene in 1,193 s before Velocyto interruption (excluded from W/T/L). Note `simpleaf`/`piscem` is roughly 4× to 5× faster (35–537 s) when splicing and long reads are not needed.
 - **Determinism:** Paired read-order shuffle, R1/R2 swap, 5-repeat determinism, and disk-spill parity are bit-exact (max abs diff 0.0).
 
-Historical v0.4.2–v0.5.1 numbers below are in [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.5.2 deltas are in the verification table above. Peak memory is measured in clean subprocesses on the same 32-thread machine. VERNIER's PBMC time covers index load, chemistry detection, alignment, and quantification through `AnnData`; other tools are timed end-to-end on the command line.
+Historical v0.4.2–v0.5.1 numbers below are in [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.6.0 vs. v0.5.2 deltas are in the verification table above. Peak memory is measured in clean subprocesses on the same 32-thread machine. VERNIER's PBMC time covers index load, chemistry detection, alignment, and quantification through `AnnData`; other tools are timed end-to-end on the command line.
 
 ### Indexing and real-data scale (full GRCh38 + GENCODE v46)
 
@@ -201,7 +213,7 @@ Historical v0.4.2–v0.5.1 numbers below are in [`benchmarks/numbers.json`](benc
 
 - **Concordance with `STARsolo` (Gene EM, 1,200 shared cells, no flags or whitelist):** per-cell UMI r = 0.99984; pseudobulk log1p r = 0.9610 on all expressed genes (0.9752 on STAR-expressed genes); Spearman 0.9513.
 - **Layer conservation:** max error of S + U + A against X is 1.65e-9.
-- **Meniscus handoff:** all 1,230 called cells plus 91,505 ambient droplets go straight into Meniscus (1.23 s), resolving T, NK, B, plasma, monocyte, dendritic, and platelet populations.
+- **Meniscus handoff (v0.4.2 baseline, Figure 3):** all 1,230 called cells plus 91,505 ambient droplets went straight into Meniscus (1.23 s), resolving T, NK, B, plasma, monocyte, dendritic, and platelet populations.
 - **Determinism:** bit-exact across 5 vs 12 threads, in-memory vs 32-shard disk spill, and read-order shuffles on 400,000 real PBMC pairs.
 
 <details><summary>Fixed internal constants</summary>
@@ -213,7 +225,7 @@ VERNIER exposes zero dataset-specific tuning knobs. Substitution scores, base co
 | Index layout (VER5; rebuild required from v0.5.1) | k = clamp(⌈log₄ G⌉, 12, 20), s = ⌈k/2⌉, t = ⌊(k − s)/2⌋; `B_CACHE` 16; strand-pooled drop-all postings cap 256 (junction cap 32, L2 cap 48); L2 pair span 8–48 bp (heavy range 17–256); junction syncmers with ≥ 3 distinct bases; 64 kb gene bins; 16 build shards; base-composition clamp [0.02, 0.48] | Derived from genome length G and the 64-byte cache line |
 | Chaining and alignment | Chaining penalties (0.12, 0.65, 0.04, 2.0, 0.06, 2.5, 0.8); abs(dd) ≤ 35; `gap_q > 4000`; `max_intron = max(500 kb, 3*p99)`; lookback 128; `ch_window = 0.20 * max_ch_sc`; `max_try` 24; `unused_self < 0.5` sub-chain suppression; annotated splice score `log2_rho_annot_odds - log2(deg) + clamp(0.5*(PWM - mu_PWM), -4.0, 0.5)` (odds −1.0 in overhang rescue, 0.0 in final scoring); de novo score `log2_rho_novel (-2.0) + 0.5*PWM + (intron_logp[lb] - lb) - log2(n_shifts)` (17 overhang / 13 microexon shifts; PWM prefilter 14.0; symmetric equivalence-class de-novo cap <= 4 chains; O(1) annotated rescue on all chains); junction-anchor budget `max(256, 4L)`; L2 budget 128; weight floor 2⁻³⁰; soft-clip 0.35/bp; `mm_window = 0.8 * (match - mismatch)`; band 14–160; 4096 bp DP chunks; X-drop 25; 8-mer bridge (180/70 kb, scores 22/14); overhang ≤ 45 bp; homopolymer 0.75; 80 kb scan (anchored exon ≥ k + 2 or ≥ 3 blocks); microexons 6–26 bp; gene overlap `in_ov <= 10`, `ex_ov >= 15`, ±3 bp | One alignment equation for all read lengths |
 | Null and pilot calibration | Min-hash pilot of 1,000 paired / 400 long reads (1,000 for the CIGAR error model, 250 for shuffles); exonic/spliced strand majority ≥ 0.80 with two-sided Binomial α = 10⁻³ (≥ 20 votes; molecule-deduplicated pilot); single α = 10⁻³ (9.966 bits); exponential-tail scale 1/ln 2, bounded by Karlin–Altschul `log2(G * L)`; MDL mixture `Q_mix = (1/5)(Q_0 + Q_KT1 + Q_KT2 + Q_KT3 + Q_per)` (periods 1..12, Beta(0.5, 0.5)-Binomial error, KT α = 0.5); one Eulerian shuffle per read when `mdl_adj < -0.25 * n_acgt` or `eff_score < thr + 2*ALPHA_BITS` | One dinucleotide-shuffle null |
-| Chemistry and quantification | Chemistry entropy 1.2/1.35, coverage 0.92, agreement 0.35–0.60; adaptive pilot 10k → 64k → 160k (< 120 pairs); long-read cassette yield ≥ 0.35, IQR ≤ 6 bp; standard 5' TSO terminators; UMI mean Phred error < 0.35 (bypassed on zero-variance uniform quality with warning); ≤ 1 N per barcode; 2-strided 8-bp / 4-fold cross-fit; UMI span 4–24 bp; single-block CB ≤ 36 bp; 32 spill shards (`VERNIER_SPILL_RECORDS` = 4M); `m_space >= 1000`; `n_genes >= 100`; barcode parent ≥ 10 reads, 20× prior, LBF (−4, −15, 1.5, 500); EM tol 1e-3 (max 200 iterations); cavity inversion: 256-point geometric λ table from ≤ 0.5 / M_eff, golden-section search on [−10, 2.5] for 40 iterations, `MAX_C` 128, `C_max` ≤ 512, unsaturated PCR PMF at u < 0.002 M_eff (≥ 50 molecules, else all), ≥ 20 counts per position; Zipf cell caller G = 200, σ = 4, slope > 1.0, score `slope * rel_mid^2` | Standard information-theoretic and convergence tolerances |
+| Chemistry and quantification | Chemistry entropy 1.2/1.35, coverage 0.92, agreement 0.35–0.60; adaptive pilot 10k → 64k → 160k (< 120 pairs); long-read cassette yield ≥ 0.35, IQR ≤ 6 bp; standard 5' TSO terminators; UMI mean Phred error < 0.35 (bypassed on zero-variance uniform quality with warning); ≤ 1 N per barcode; 2-strided 8-bp / 4-fold cross-fit; UMI span 4–24 bp; single-block CB ≤ 36 bp; 32 spill shards (`VERNIER_SPILL_RECORDS` = 4M); `m_space >= 1000`; `n_genes >= 100`; barcode parent ≥ 10 reads, 20× prior, LBF (−4, −15, 1.5, 500); EM tol 1e-3 (max 200 iterations); cavity inversion: 256-point geometric λ table from ≤ 0.5 / M_eff, golden-section search on [−10, 2.5] for 40 iterations, `MAX_C` 128, `C_max` ≤ 512, unsaturated PCR PMF at u < 0.002 M_eff (≥ 50 molecules, else all), ≥ 20 counts per position; compositional cell caller (Kiefer-Wolfowitz NPMLE 2-sample G-test, n_mc = 2048 + 31-split 5-fold cross-fitted saddlepoint LRT with depth-matched split-conformal guard at n_ref * alpha >= 1, BH FDR 0.01, u_med 0.5, hi_start 0.95, it < 2, pseudo 1.0, continuous EM counts) | Standard information-theoretic and convergence tolerances |
 
 </details>
 
@@ -222,7 +234,7 @@ VERNIER exposes zero dataset-specific tuning knobs. Substitution scores, base co
 - **Stream & SIMD determinism scope:** Full-file read-order permutation invariance holds for regular seekable files (non-seekable paired streams calibrate from the first 262,144 valid records). Equal-score gapped CIGAR placement and exact-score chain ties are not bit-exact between AVX2/FMA float DP and scalar double DP (0.00 pp benchmark change).
 - **Speed:** 2M PBMC pairs take 16.94 s, faster than `kallisto|bustools` (22.05 s) and within 1.22× of `STARsolo` (13.87 s) at 5.1× lower RAM; `piscem|alevin-fry` is 5.1× faster when splicing and long reads are not needed.
 - **Retro-pseudogenes:** strict per-cell EM leaves exonic counts split between parent genes and exact-copy pseudogenes (e.g. RPL21 / RPL21P16: 1,875 / 1,414 vs `STARsolo` 3,566 / 104).
-- **Cell calling:** the one-dimensional knee caller may split two real populations that differ about 10× in depth; all droplets are kept for downstream callers.
+- **Cell calling:** the zero-knee compositional caller resolves low-UMI cells beside 50× deeper cells (100/100 recall at 100 vs. 5,000 UMIs) with 0 false calls on depth-gradient nulls; all droplets remain in the unfiltered matrix with `p_cell` and UMI totals for optional filtering.
 - **GPU:** the CUDA accelerator covers only batch seed lookup and runs at 0.87× of a 32-core CPU.
 - **Platforms and scale:** macOS wheels are single-threaded; total stored postings cap at 2³² (about 30 Gbp of genome).
 
@@ -234,7 +246,7 @@ Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026vernier,
   author  = {Tarashansky, Alexander},
   title   = {VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier},
-  version = {0.5.2},
+  version = {0.6.0},
   year    = {2026},
   url     = {https://github.com/openevidence/vernier}
 }

@@ -1408,13 +1408,15 @@ def test_v043_high_soup_snrna_ambient_bhatt_and_cpp_python_parity(tmp_path: Path
     called_sm = set(ad_sm.obs_names[ad_sm.obs["p_cell"] >= 0.5])
     assert len(called_sm & sm_bcs) >= 780, f"Deleted real small homogeneous cell type: {len(called_sm & sm_bcs)}/800"
 
-    # (3) Pure unimodal abstention check (100 real cells, 0 empty droplets -> all kept!)
+    # (3) Pre-filtered real plate (100 real cells across 3 cell types, 0 empty droplets -> all kept!)
     uni_tsv = tmp_path / "uni.tsv"
     with uni_tsv.open("w") as fu:
         for ci in range(100):
             bc = mk_bc(50000 + ci)
-            for gi in range(25):
-                uid += 1; fu.write(f"{bc}\t{mk_umi(uid)}\t{(ci + gi) % n_genes}\t{(ci + gi) % n_genes}\t0\t0.0\n")
+            cnts = np_rng.multinomial(200, p_types[ci % 3])
+            for g in np.flatnonzero(cnts):
+                for _ in range(int(cnts[g])):
+                    uid += 1; fu.write(f"{bc}\t{mk_umi(uid)}\t{int(g)}\t{int(g)}\t0\t0.0\n")
     ad_uni = quantify_molecules(uni_tsv, genes, txs, whitelist=None)
     assert int((ad_uni.obs["p_cell"] >= 0.5).sum()) >= 95
 

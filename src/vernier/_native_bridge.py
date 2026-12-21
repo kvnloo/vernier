@@ -624,3 +624,72 @@ def is_sra_path(path: str | Path) -> bool:
             return f.read(8) == b"NCBI.sra"
     except OSError:
         return False
+
+
+def _fnv1a_obs_hashes(obs_names) -> np.ndarray:
+    mask = (1 << 64) - 1
+    out = np.empty(len(obs_names), dtype=np.uint64)
+    for i, s in enumerate(obs_names):
+        h = 14695981039346656037
+        for b in str(s).encode("utf-8"):
+            h = ((h ^ b) * 1099511628211) & mask
+        out[i] = h
+    return out
+
+
+def call_cells_dm_gtest_native(
+    X_csr,
+    fdr_alpha: float = 0.01,
+    n_mc: int = 2048,
+    mc_seed: int = 42,
+    n_threads: int = 0,
+    obs_names=None,
+) -> np.ndarray:
+    """Invoke the compiled C++20 compositional ambient-profile cell caller directly."""
+    import os
+    lib = get_lib()
+    fn = lib.vernier_call_cells_dm_gtest
+    fn.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_double,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    fn.restype = ctypes.c_int64
+    X = X_csr.tocsr()
+    n_obs, n_genes = int(X.shape[0]), int(X.shape[1])
+    if n_obs == 0:
+        return np.zeros(0, dtype=np.float32)
+    ip = np.ascontiguousarray(X.indptr, dtype=np.int64)
+    ix = np.ascontiguousarray(X.indices, dtype=np.int32)
+    da = np.ascontiguousarray(X.data, dtype=np.float32)
+    if obs_names is None:
+        import warnings
+        warnings.warn(
+            "call_cells_dm_gtest_native called with obs_names=None; identical single-molecule rows "
+            "use content-based hashing which can mildly correlate cross-fitting splits. "
+            "Pass unique obs_names (as the mapping pipeline does) for strict split independence.",
+            UserWarning,
+            stacklevel=2,
+        )
+    oh_arr = _fnv1a_obs_hashes(obs_names) if obs_names is not None else None
+    oh_ptr = oh_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if oh_arr is not None else ctypes.POINTER(ctypes.c_uint64)()
+    out = np.empty(n_obs, dtype=np.float32)
+    nt = int(n_threads) if int(n_threads) > 0 else max(1, min(32, os.cpu_count() or 1))
+    fn(
+        n_obs, n_genes,
+        ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ix.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        da.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        float(fdr_alpha), int(n_mc), int(mc_seed), nt,
+        oh_ptr,
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+    )
+    return out

@@ -311,7 +311,7 @@ static inline std::string rc_dna_canon(const std::string& s) {
             case 'A': case 'a': rc[i] = 'T'; break;
             case 'C': case 'c': rc[i] = 'G'; break;
             case 'G': case 'g': rc[i] = 'C'; break;
-            case 'T': case 't': rc[i] = 'A'; break;
+            case 'T': case 't': case 'U': case 'u': rc[i] = 'A'; break;
             default: rc[i] = 'N'; break;
         }
     }
@@ -835,7 +835,14 @@ struct MinHashPilot {
         uint64_t hf = 14695981039346656037ULL, hr = 14695981039346656037ULL;
         const size_t n = s.size();
         for (size_t i = 0; i < n; ++i) {
-            unsigned char cf = static_cast<unsigned char>(s[i]);
+            unsigned char cf;
+            switch (s[i]) {
+                case 'A': case 'a': cf = 'A'; break;
+                case 'C': case 'c': cf = 'C'; break;
+                case 'G': case 'g': cf = 'G'; break;
+                case 'T': case 't': case 'U': case 'u': cf = 'T'; break;
+                default: cf = 'N'; break;
+            }
             hf ^= cf; hf *= 1099511628211ULL;
             char cr_c = s[n - 1 - i];
             unsigned char cr;
@@ -843,7 +850,7 @@ struct MinHashPilot {
                 case 'A': case 'a': cr = 'T'; break;
                 case 'C': case 'c': cr = 'G'; break;
                 case 'G': case 'g': cr = 'C'; break;
-                case 'T': case 't': cr = 'A'; break;
+                case 'T': case 't': case 'U': case 'u': cr = 'A'; break;
                 default: cr = 'N'; break;
             }
             hr ^= cr; hr *= 1099511628211ULL;
@@ -1455,10 +1462,21 @@ const char* vernier_map_and_quantify_long(
                         size_t tp = cur.find(tcore, cdna_s);
                         if (tp != std::string::npos && tp < search_hi) cdna_s = std::min(cur.size(), tp + term_seq.size());
                     } else {
-                        size_t pt = cur.find("TTTTTT", cdna_s);
-                        if (pt != std::string::npos && pt < search_hi) {
+                        size_t pt = std::string::npos;
+                        size_t run_t = 0;
+                        for (size_t pi = cdna_s; pi < std::min(cur.size(), search_hi + 6); ++pi) {
+                            char ch = cur[pi];
+                            if (ch == 'T' || ch == 't' || ch == 'U' || ch == 'u') {
+                                if (++run_t == 6) {
+                                    size_t st_p = pi - 5;
+                                    if (st_p < search_hi) pt = st_p;
+                                    break;
+                                }
+                            } else run_t = 0;
+                        }
+                        if (pt != std::string::npos) {
                             cdna_s = pt + 6;
-                            while (cdna_s < cur.size() && cur[cdna_s] == 'T') cdna_s++;
+                            while (cdna_s < cur.size() && (cur[cdna_s] == 'T' || cur[cdna_s] == 't' || cur[cdna_s] == 'U' || cur[cdna_s] == 'u')) cdna_s++;
                         }
                     }
                     size_t next_a = find_anc_fuzzy(cur, cdna_s + 50);
@@ -2977,3 +2995,29 @@ const char* vernier_merge_shards(
 }
 
 } // extern "C"
+
+
+extern "C" int64_t vernier_call_cells_dm_gtest(
+    int64_t n_obs,
+    int64_t n_genes,
+    const int64_t* indptr,
+    const int32_t* indices,
+    const float* data,
+    double fdr_alpha,
+    int n_mc,
+    uint64_t mc_seed,
+    int n_threads,
+    const uint64_t* obs_hashes,
+    float* out_p_cell
+) {
+    if (n_obs <= 0 || n_genes <= 0 || !indptr || !indices || !data || !out_p_cell) return 0;
+    std::vector<float> p_vec;
+    std::vector<uint8_t> is_vec;
+    int64_t called = vernier::call_cells_dm_gtest_csr(
+        static_cast<size_t>(n_obs), static_cast<size_t>(n_genes),
+        indptr, indices, data, p_vec, is_vec,
+        n_threads, fdr_alpha, n_mc, mc_seed, obs_hashes
+    );
+    std::memcpy(out_p_cell, p_vec.data(), static_cast<size_t>(n_obs) * sizeof(float));
+    return called;
+}
