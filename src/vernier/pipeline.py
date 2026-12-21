@@ -7,7 +7,7 @@ from typing import Sequence
 
 import json
 from ._native_bridge import NativeIndex, is_sra_path, probe_fastqs_native
-from .chemistry import ChemistrySpec, infer_chemistry, infer_chemistry_from_streams
+from .chemistry import ChemistrySpec, UnresolvedChemistryError, infer_chemistry, infer_chemistry_from_streams
 from .seqspec_io import export_seqspec, load_seqspec
 
 
@@ -81,6 +81,7 @@ class Vernier:
         spot_range: tuple[int, int] | None = None,
         emit_shards: str | Path | None = None,
         layout_from: str | Path | dict | None = None,
+        allow_unbarcoded: bool = False,
     ):
         """End-to-end zero-flag native C++20/OpenMP mapping and quantification returning an ambient-preserving AnnData."""
         strand_map = {"auto": 99, "forward": 1, "reverse": -1, "unstranded": 0}
@@ -149,6 +150,48 @@ class Vernier:
                     except OSError:
                         pass
             chem = self.detect_chemistry(sra_path if is_sra else detect_pair)
+            if chem.mode == "long_read_no_cb" and not allow_unbarcoded:
+                raise UnresolvedChemistryError(
+                    "VERNIER could not resolve a cell barcode in long-read input (mode=long_read_no_cb, cb_len=0). "
+                    "Refusing to write a 1-cell pseudobulk matrix; pass an explicit ChemistrySpec, --seqspec, "
+                    "or allow_unbarcoded=True (--allow-unbarcoded) if this run is intentionally bulk/unbarcoded.",
+                    status="no_barcode_long_read",
+                    exit_code=3,
+                    diagnostics={"inferred_layout": chem.to_dict()},
+                )
+            if (
+                is_paired
+                and not allow_unbarcoded
+                and chem.mode in ("standard_droplet", "combinatorial", "anchor_relative_stagger")
+                and chem.cb_len > 0
+            ):
+                from ._probe import _bio_max_constant_run
+                from .chemistry import _read_fq_sample
+                cdna_idx = 1 - int(chem.cb_stream or 0)
+                if is_sra:
+                    _, bio_streams = probe_fastqs_native([str(sra_path)], None, max_reads=20000, pilot_cap=2000)
+                    bio_seqs = bio_streams[cdna_idx] if cdna_idx < len(bio_streams) else []
+                else:
+                    cdna_p = r2_list[0] if cdna_idx == 1 else r1_list[0]
+                    bio_seqs = _read_fq_sample(cdna_p, max_reads=2000)
+                if bio_seqs:
+                    lens_b = sorted(len(s) for s in bio_seqs)
+                    cdna_med = int(lens_b[len(lens_b) // 2])
+                    const_run = _bio_max_constant_run(bio_seqs, cdna_med)
+                    if chem.umi_len == 0 or cdna_med < 30 or const_run >= 10:
+                        raise UnresolvedChemistryError(
+                            f"VERNIER detected a non-RNA short-tag/fixed-oligo or no-UMI library "
+                            f"(umi_len={chem.umi_len}, cdna_median_len={cdna_med}, cdna_max_constant_run={const_run}). "
+                            f"Refusing to map phantom cells; pass an explicit ChemistrySpec, --seqspec, "
+                            f"or allow_unbarcoded=True (--allow-unbarcoded) to override.",
+                            status="atac_or_short_tag_only",
+                            exit_code=3,
+                            diagnostics={
+                                "inferred_layout": chem.to_dict(),
+                                "cdna_median_len": cdna_med,
+                                "cdna_max_constant_run": const_run,
+                            },
+                        )
 
         if export_seqspec_path is not None:
             exp_fqs = [sra_path] if is_sra else ([r1_list[0], r2_list[0]] if is_paired else [fq_list[0]])
@@ -239,6 +282,14 @@ class Vernier:
             )
 
         adata.uns["vernier_chemistry"] = chem.to_dict()
+        if map_stats.get("umi_qual_uniform"):
+            import warnings
+            warnings.warn(
+                "Uniform read quality scores detected (zero variance); skipping Phred UMI quality filter "
+                "and filtering UMIs on non-ACGT bases only.",
+                UserWarning,
+                stacklevel=2,
+            )
         adata.uns["vernier_mapping_stats"] = map_stats
         return adata
 
@@ -282,6 +333,7 @@ def map(
     spot_range: tuple[int, int] | None = None,
     emit_shards: str | Path | None = None,
     layout_from: str | Path | dict | None = None,
+    allow_unbarcoded: bool = False,
 ):
     """Top-level convenience wrapper: map FASTQ(s) or local .sra directly with a loaded or path index."""
     v = index if isinstance(index, Vernier) else Vernier.load_index(index, n_threads=threads)
@@ -298,6 +350,7 @@ def map(
         spot_range=spot_range,
         emit_shards=emit_shards,
         layout_from=layout_from,
+        allow_unbarcoded=allow_unbarcoded,
     )
 
 

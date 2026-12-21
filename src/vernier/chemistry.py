@@ -508,10 +508,16 @@ def _cross_locus_agreement(
         ag2, vc2 = _pair_agree_and_counts(prs)
         return ag2, vc2, len(prs)
 
-    cand_starts = set()
+    cand_windows: set[tuple[int, ...]] = set()
     for i in range(0, L - anchor_win + 1, 2):
         if np.all(H[i : i + anchor_win] >= 1.2):
-            cand_starts.add(i)
+            cand_windows.add(tuple(range(i, i + anchor_win)))
+    # Include 2-strided windows spanning 2*anchor_win bases so split-synthesized half-barcodes
+    # (e.g. 8+8 bp with constrained dinucleotide junctions) constrain both halves simultaneously.
+    for i in range(0, L - 2 * anchor_win + 2, 2):
+        w_str = tuple(range(i, i + 2 * anchor_win, 2))
+        if all(H[p] >= 1.2 for p in w_str):
+            cand_windows.add(w_str)
     i = 0
     while i < L:
         if H[i] >= 1.2:
@@ -519,35 +525,39 @@ def _cross_locus_agreement(
             while j < L and H[j] >= 1.2:
                 j += 1
             if j - i >= anchor_win:
-                cand_starts.add(i)
-                cand_starts.add(j - anchor_win)
+                cand_windows.add(tuple(range(i, i + anchor_win)))
+                cand_windows.add(tuple(range(j - anchor_win, j)))
+            if j - i >= 2 * anchor_win:
+                cand_windows.add(tuple(range(i, i + 2 * anchor_win, 2)))
+                cand_windows.add(tuple(range(j - 2 * anchor_win + 1, j, 2)))
             i = j
         else:
             i += 1
 
     best_profiles = []
-    for start in sorted(cand_starts):
-        res_s = _agree_given(list(range(start, start + anchor_win)))
+    for win_t in sorted(cand_windows):
+        w1_list = list(win_t)
+        res_s = _agree_given(w1_list)
         if res_s is None or res_s[2] < 25:
             continue
         agree, vc, np_s = res_s
-        outside = [p for p in var_pos if not (start <= p < start + anchor_win)]
+        w1_s = set(w1_list)
+        outside = [p for p in var_pos if p not in w1_s]
         kappa2 = float(sum(
             (max(0.0, agree[p] - p2[p]) / max(0.05, 1.0 - p2[p])) ** 2
             for p in outside
             if vc[p] > 0.0
         ))
-        best_profiles.append((kappa2, np_s, start, agree, vc))
+        best_profiles.append((kappa2, np_s, w1_list, agree, vc))
 
     if not best_profiles:
         res0 = np.full(L, 0.25)
         return (res0, 0) if return_stats else res0
     def _cross_fit_profile(
-        seed_start: int, seed_agree: np.ndarray, seed_vc: np.ndarray, seed_npairs: int
+        w1_pos: list[int], seed_agree: np.ndarray, seed_vc: np.ndarray, seed_npairs: int
     ) -> tuple[np.ndarray, int]:
         # Cross-fit seed W1 via disjoint W2 and interleaved even/odd halves so every position is
         # evaluated strictly out-of-sample (zero self-conditioned 1.000 leakage and zero 8-mer sub-block bias).
-        w1_pos = list(range(seed_start, seed_start + anchor_win))
         w1_set = set(w1_pos)
         out_sig = []
         for p in var_pos:
@@ -577,6 +587,23 @@ def _cross_locus_agreement(
                     if len(sig2) >= 2 * anchor_win
                     else sorted(w1_pos + w2_pos)
                 )
+                # Prefer 4-fold out-of-sample cross-fit (conditioning on 3/4 of top_sig, e.g. 12 of 16 bp)
+                # to eliminate cross-cell 8-mer collisions in high-cell-count libraries; fall back to 2-fold.
+                if len(top_sig) >= 2 * anchor_win:
+                    fold_res = []
+                    for fi in range(4):
+                        cond_f = [p for idx_p, p in enumerate(top_sig) if idx_p % 4 != fi]
+                        rf = _agree_given(cond_f)
+                        if rf is None:
+                            fold_res = []
+                            break
+                        fold_res.append(rf)
+                    if len(fold_res) == 4:
+                        out_ag = sum(rf[0] for rf in fold_res) / len(fold_res)
+                        for fi in range(4):
+                            for p in top_sig[fi::4]:
+                                out_ag[p] = fold_res[fi][0][p]
+                        return out_ag, int(max(rf[2] for rf in fold_res))
                 s_even = top_sig[0::2]
                 s_odd = top_sig[1::2]
                 res_e = _agree_given(s_even)
@@ -626,25 +653,59 @@ def _cross_locus_agreement(
     # comparing unbiased top-(2*anchor_win) kappa^2 selects the sharper true cell-barcode cluster at every
     # read length without any length cutoff or primer heuristic).
     covered: set[int] = set()
-    win_score = -1.0
+    win_key: tuple[int, int, float, int] | None = None
     win_agree = None
     win_npairs = 0
-    for _, np_s, st_s, ag_s, vc_s in best_profiles:
-        w1 = range(st_s, st_s + anchor_win)
-        if any(p in covered for p in w1):
+    for _, np_s, w1_list, ag_s, vc_s in best_profiles:
+        if all(p in covered for p in w1_list):
             continue
-        cf_ag, cf_np = _cross_fit_profile(st_s, ag_s, vc_s, np_s)
-        covered.update(w1)
+        cf_ag, cf_np = _cross_fit_profile(w1_list, ag_s, vc_s, np_s)
+        var_ag = cf_ag[var_pos]
+        hi_vals = var_ag[var_ag > 0.42]
+        top_c = float(np.median(hi_vals)) if hi_vals.size > 0 else 0.25
+        thr_c = max(0.42, 0.5 * (0.25 + top_c)) if (var_ag.size > 0 and float(np.max(var_ag)) > 0.50) else 0.50
+        hi_mask = np.zeros(L, dtype=bool)
+        hi_pos_c = []
         for p in var_pos:
-            if cf_ag[p] > 0.50:
-                covered.add(p)
+            if cf_ag[p] > thr_c:
+                hi_mask[p] = True
+                hi_pos_c.append(p)
+        cb_runs: list[tuple[int, int]] = []
+        p_idx = 0
+        while p_idx < L:
+            if hi_mask[p_idx]:
+                q_idx = p_idx
+                while q_idx < L and hi_mask[q_idx]:
+                    q_idx += 1
+                if q_idx - p_idx >= 6:
+                    cb_runs.append((p_idx, q_idx))
+                p_idx = q_idx
+            else:
+                p_idx += 1
+        cb_tot = sum(b - a for a, b in cb_runs)
+        is_bounded = 0 < cb_tot <= 36
+        if is_bounded:
+            covered.update(hi_pos_c)
+        else:
+            covered.update(w1_list)
+            for a_r, b_r in cb_runs:
+                if (b_r - a_r) > 36:
+                    covered.update(range(a_r, b_r))
+        has_adj_umi = False
+        if cb_runs:
+            c_min, c_max = cb_runs[0][0], cb_runs[-1][1]
+            if c_max + 4 <= L and all(H[k] >= 1.2 and not hi_mask[k] for k in range(c_max, c_max + 4)):
+                has_adj_umi = True
+            if c_min >= 4 and all(H[k] >= 1.2 and not hi_mask[k] for k in range(c_min - 4, c_min)):
+                has_adj_umi = True
         k2_cf = sorted(
             ((max(0.0, cf_ag[p] - p2[p]) / (1.0 - p2[p])) ** 2 for p in var_pos if p2[p] < 1.0),
             reverse=True,
         )
         sc_cf = float(sum(k2_cf[: 2 * anchor_win]))
-        if win_agree is None or (sc_cf, cf_np) > (win_score, win_npairs):
-            win_score = sc_cf
+        cand_key = (int(is_bounded and has_adj_umi), int(is_bounded), sc_cf, cf_np)
+        if win_agree is None or win_key is None or cand_key > win_key:
+            win_key = cand_key
             win_agree = cf_ag
             win_npairs = cf_np
     assert win_agree is not None
@@ -932,9 +993,11 @@ def infer_chemistry_from_streams(
             pref_cons = "".join(Counter(x[p] for x in c_seqs).most_common(1)[0][0] for p in range(v0))
             full_anchor = anchor + pref_cons
         if cb_len <= 0:
-            raise ValueError(
+            raise UnresolvedChemistryError(
                 "VERNIER detected a barcoded long-read cassette but could not resolve a cell barcode span "
-                "(cb_len=0). Provide a declarative --seqspec YAML file or an explicit ChemistrySpec."
+                "(cb_len=0). Provide a declarative --seqspec YAML file or an explicit ChemistrySpec.",
+                status="unresolved_chemistry",
+                exit_code=3,
             )
         return ChemistrySpec(
             mode="long_read_concatemer" if concat_mult >= 2 else "long_read_single",
@@ -1032,6 +1095,15 @@ def infer_chemistry_from_streams(
             cb_stream = 0 if med_lens[0] <= med_lens[1] else 1
         cdna_stream = 1 - cb_stream
 
+    def _non_acgt_frac(seqs_in: Sequence[str], length: int) -> np.ndarray:
+        n_s = len(seqs_in)
+        if n_s == 0 or length <= 0:
+            return np.zeros(max(0, length), dtype=np.float64)
+        return np.array(
+            [sum(1 for s in seqs_in if len(s) > p and s[p] not in "ACGT") / n_s for p in range(length)],
+            dtype=np.float64,
+        )
+
     def _infer_paired_for_orientation(cb_idx: int, max_len: int = 90) -> ChemistrySpec | None:
         cdna_idx = 1 - cb_idx
         st_cb = streams[cb_idx]
@@ -1122,8 +1194,9 @@ def infer_chemistry_from_streams(
         H, _ = _pos_entropy_and_cov(st_cb, L)
         is_var = H >= 1.2
         agree = _cross_locus_agreement(st_cb, st_cdna, L, H, anchor_win=8)
-        cb_top = float(np.percentile(agree[is_var], 90)) if np.any(is_var) else 0.25
-        ag_thr = max(0.42, 0.5 * (0.25 + cb_top)) if cb_top > 0.50 else 0.50
+        hi_ag = agree[is_var & (agree > 0.42)]
+        cb_top = float(np.median(hi_ag)) if hi_ag.size > 0 else 0.25
+        ag_thr = max(0.42, 0.5 * (0.25 + cb_top)) if (np.any(is_var) and float(np.max(agree[is_var])) > 0.50) else 0.50
         is_cb = is_var & (agree > ag_thr)
 
         cb_spans: list[tuple[int, int]] = []
@@ -1155,21 +1228,41 @@ def infer_chemistry_from_streams(
                 i = j
             else:
                 i += 1
+        n_frac_u = _non_acgt_frac(st_cb, L)
+        def _clip_dead_umi_edges(sp: tuple[int, int]) -> tuple[int, int]:
+            u0_c, u1_c = sp
+            while u0_c < u1_c and n_frac_u[u0_c] >= 0.50:
+                u0_c += 1
+            while u1_c > u0_c and n_frac_u[u1_c - 1] >= 0.50:
+                u1_c -= 1
+            return (u0_c, u1_c) if (u1_c - u0_c) >= 4 else sp
+
         if umi_spans and cb_spans:
             cb_min, cb_max = cb_spans[0][0], cb_spans[-1][1]
             trimmed_umis: list[tuple[int, int]] = []
             for sp in umi_spans:
+                sp = _clip_dead_umi_edges(sp)
                 if sp[0] == cb_max or sp[1] == cb_min:
                     sp = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, sp[0], sp[1])
                 trimmed_umis.append(sp)
-            adj_umis = [sp for sp in trimmed_umis if (sp[0] == cb_max or sp[1] == cb_min) and (4 <= (sp[1] - sp[0]) <= 24)]
+            def _umi_rank(sp: tuple[int, int]) -> tuple[int, int]:
+                valid_n = sum(1 for p in range(sp[0], sp[1]) if n_frac_u[p] < 0.50)
+                return (valid_n, sp[1] - sp[0])
+
+            bounded_umis = [sp for sp in trimmed_umis if 4 <= (sp[1] - sp[0]) <= 24]
+            adj_umis = [sp for sp in bounded_umis if sp[0] == cb_max or sp[1] == cb_min]
             if adj_umis:
-                umi_span = max(adj_umis, key=lambda sp: sp[1] - sp[0])
+                umi_span = max(adj_umis, key=_umi_rank)
+            elif bounded_umis:
+                umi_span = max(bounded_umis, key=_umi_rank)
             else:
-                umi_span = max(trimmed_umis, key=lambda sp: sp[1] - sp[0])
+                umi_span = None
         else:
-            umi_span = max(umi_spans, key=lambda sp: sp[1] - sp[0]) if umi_spans else None
+            cand_u = [sp for sp in (_clip_dead_umi_edges(s) for s in umi_spans) if 4 <= (sp[1] - sp[0]) <= 24]
+            umi_span = max(cand_u, key=lambda sp: sp[1] - sp[0]) if cand_u else None
         umi_len_c = (umi_span[1] - umi_span[0]) if umi_span else 0
+        if len(cb_spans) == 1 and cb_len_c > 36:
+            return None
         return ChemistrySpec(
             mode="combinatorial" if len(cb_spans) > 1 else "standard_droplet",
             cb_stream=cb_idx,

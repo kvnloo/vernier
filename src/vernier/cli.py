@@ -60,6 +60,7 @@ def main(argv=None) -> int:
     p_map.add_argument("--seqspec", default=None, help="Declarative seqspec YAML file overriding blind chemistry detection")
     p_map.add_argument("--export-seqspec", default=None, help="Write active/inferred chemistry to a seqspec YAML file")
     p_map.add_argument("--isoforms", default=None, help="Optional output .h5ad path for transcript-level isoform quantification (or pass `--isoforms 1` with --emit-shards)")
+    p_map.add_argument("--allow-unbarcoded", action="store_true", help="Explicitly allow unbarcoded bulk long-read quantification (otherwise unresolved long reads exit 3)")
     p_map.add_argument("--r1", nargs="+", default=None, help="Multi-lane Read 1 FASTQ files (paired with --r2)")
     p_map.add_argument("--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
     p_map.add_argument("fastqs", nargs="*", help="Input FASTQ file(s) or local .sra archive")
@@ -138,6 +139,7 @@ def main(argv=None) -> int:
                 fq_arg, protocol_strand=args.strand, max_reads=args.max_reads, out_sam=args.sam,
                 seqspec=args.seqspec, export_seqspec_path=args.export_seqspec, compute_isoforms=bool(args.isoforms),
                 spot_range=spot_rng, emit_shards=args.emit_shards, layout_from=args.layout_from,
+                allow_unbarcoded=bool(args.allow_unbarcoded),
             )
         except UnresolvedChemistryError as exc:
             print(json.dumps({"status": exc.status, "exit_code": exc.exit_code, "error": str(exc), **exc.diagnostics}, indent=2))
