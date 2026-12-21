@@ -29,18 +29,31 @@ def _load_yaml_fallback(text: str, path: str | Path) -> dict[str, Any]:
             except ValueError:
                 return s
 
+    def _strip_comment(s: str) -> str:
+        quote = ""
+        for idx_c, ch in enumerate(s):
+            if quote:
+                if ch == quote:
+                    quote = ""
+            elif ch in ('"', "'"):
+                quote = ch
+            elif ch == "#" and (idx_c == 0 or s[idx_c - 1].isspace()):
+                return s[:idx_c].rstrip()
+        return s.rstrip()
+
+    def _is_tag_only(val: str) -> bool:
+        return val.startswith("!") and " " not in val
+
     raw_lines: list[tuple[int, str]] = []
     for ln in text.splitlines():
         stripped = ln.lstrip(" ")
         indent = len(ln) - len(stripped)
         if not stripped or stripped.startswith("#") or stripped.startswith("!"):
             continue
+        stripped = _strip_comment(stripped)
         if stripped.startswith("- !"):
-            stripped = "-"
-        elif "#" in stripped and '"' not in stripped and "'" not in stripped:
-            stripped = stripped.split("#", 1)[0].rstrip()
-        else:
-            stripped = stripped.rstrip()
+            after_tag = stripped[2:].split(None, 1)
+            stripped = f"- {after_tag[1]}" if len(after_tag) > 1 else "-"
         if stripped:
             raw_lines.append((indent, stripped))
 
@@ -65,7 +78,7 @@ def _load_yaml_fallback(text: str, path: str | Path) -> dict[str, Any]:
                     k, _, v = rest.partition(":")
                     item: dict[str, Any] = {}
                     v_s = v.strip()
-                    if v_s:
+                    if v_s and not _is_tag_only(v_s):
                         item[k.strip()] = _parse_scalar(v_s)
                         idx += 1
                     else:
@@ -84,7 +97,7 @@ def _load_yaml_fallback(text: str, path: str | Path) -> dict[str, Any]:
                             break
                         sk, _, sv = sub_ln.partition(":")
                         sv_s = sv.strip()
-                        if sv_s:
+                        if sv_s and not _is_tag_only(sv_s):
                             item[sk.strip()] = _parse_scalar(sv_s)
                             idx += 1
                         else:
@@ -109,7 +122,7 @@ def _load_yaml_fallback(text: str, path: str | Path) -> dict[str, Any]:
                 break
             k, _, v = ln.partition(":")
             v_s = v.strip()
-            if v_s:
+            if v_s and not _is_tag_only(v_s):
                 obj[k.strip()] = _parse_scalar(v_s)
                 idx += 1
             else:
