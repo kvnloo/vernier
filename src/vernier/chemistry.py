@@ -111,6 +111,8 @@ class ChemistrySpec:
     strand: str = "auto"
     pilot_reads: int = 0
     map_rates: list[float] = field(default_factory=list)
+    cdna_median_len: int = 0
+    cdna_min_block_const_run: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -268,6 +270,125 @@ def _pos_entropy_and_cov(seqs: Sequence[str], max_len: int) -> tuple[np.ndarray,
     with np.errstate(divide="ignore", invalid="ignore"):
         H = -np.sum(np.where(p > 0, p * np.log2(p), 0.0), axis=1)
     return H, cov
+
+
+def _bio_max_constant_run_slice(seqs: Sequence[str], max_len: int, sample_n: int = 4000) -> int:
+    """Longest contiguous run of position-locked low-entropy cycles (H < 0.8 bits) in one read slice."""
+    L = min(max_len, 150)
+    if L < 10 or len(seqs) < 20:
+        return 0
+    step = max(1, len(seqs) // sample_n)
+    sample = seqs[::step][:sample_n]
+    H, cov = _pos_entropy_and_cov(sample, L)
+    best = cur = 0
+    for i in range(L):
+        if cov[i] >= 0.50 and H[i] < 0.80:
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            cur = 0
+    return best
+
+
+def _bio_min_block_constant_run(seqs: Sequence[str], max_len: int, block_reads: int = 2000) -> int:
+    """Minimum constant-base run across contiguous block_reads-sized windows of the biological pilot.
+    A true fixed-architecture non-RNA oligo (ADT/HTO/CMO/CRISPR) carries its constant handle in EVERY window,
+    whereas coordinate-sorted prefix-biased RNA has diverse high-entropy cDNA in windows past the prefix."""
+    n = len(seqs)
+    if n < 20 or max_len < 10:
+        return 0
+    if n < 2 * block_reads:
+        return _bio_max_constant_run_slice(seqs, max_len)
+    n_win = n // block_reads
+    best = _bio_max_constant_run_slice(seqs[:block_reads], max_len, sample_n=block_reads)
+    if best < 10:
+        return best
+    for k in range(1, n_win):
+        cr = _bio_max_constant_run_slice(seqs[k * block_reads : (k + 1) * block_reads], max_len, sample_n=block_reads)
+        if cr < best:
+            best = cr
+            if best < 10:
+                return best
+    rem = n - n_win * block_reads
+    if rem >= 400:
+        cr = _bio_max_constant_run_slice(seqs[-rem:], max_len, sample_n=rem)
+        if cr < best:
+            best = cr
+    return best
+
+
+def _cross_locus_agreement_combinatorial_lobo(
+    st_cb: Sequence[str],
+    st_cdna: Sequence[str],
+    L: int,
+    H: np.ndarray,
+    vblocks: Sequence[tuple[int, int]],
+) -> np.ndarray | None:
+    """Leave-one-block-out cross-locus agreement across >= 2 variable blocks separated by constant linkers.
+    Conditioning on all OTHER variable blocks resolves full multi-tier combinatorial cell barcodes
+    (e.g., 4-tier PIP-seq 8+6+6+8 + 12-bp UMI, Parse, SPLiT-seq) without sub-barcode pool collisions."""
+    if len(vblocks) < 2:
+        return None
+    ag_lobo = np.full(L, 0.25, dtype=np.float64)
+    any_ok = False
+    for bi, (a, b) in enumerate(vblocks):
+        other_pos: list[int] = []
+        for bj, (oa, ob) in enumerate(vblocks):
+            if bj == bi:
+                continue
+            if ob - oa <= 10:
+                other_pos.extend(range(oa, ob))
+            elif oa > 0:
+                other_pos.extend(range(oa, oa + 8))
+            else:
+                other_pos.extend(range(ob - 8, ob))
+        if len(other_pos) < 8:
+            continue
+        bkt: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for x, y in zip(st_cb, st_cdna):
+            if len(x) < L or len(y) < 28:
+                continue
+            key = "".join(x[p] for p in other_pos)
+            if "N" in key:
+                continue
+            loc_s = y[-24:-4] if len(y) >= 28 else y[-20:]
+            bkt[key].append((x, loc_s))
+        same = np.zeros(b - a, dtype=np.float64)
+        tot = np.zeros(b - a, dtype=np.float64)
+        npairs = 0
+        for items in bkt.values():
+            if len(items) < 2:
+                continue
+            seen_loc: dict[str, str] = {}
+            for x, loc in items:
+                if loc not in seen_loc:
+                    seen_loc[loc] = x
+                    if len(seen_loc) >= 8:
+                        break
+            xs = list(seen_loc.values())
+            for ii in range(len(xs)):
+                for jj in range(ii + 1, len(xs)):
+                    npairs += 1
+                    xa, xb = xs[ii], xs[jj]
+                    for k in range(b - a):
+                        ca, cb_c = xa[a + k], xb[a + k]
+                        if ca in "ACGT" and cb_c in "ACGT":
+                            tot[k] += 1.0
+                            if ca == cb_c:
+                                same[k] += 1.0
+                    if npairs >= 4000:
+                        break
+                if npairs >= 4000:
+                    break
+            if npairs >= 4000:
+                break
+        if npairs >= 20:
+            any_ok = True
+            for k in range(b - a):
+                if tot[k] >= 20:
+                    ag_lobo[a + k] = same[k] / tot[k]
+    return ag_lobo if any_ok else None
 
 
 def _trim_umi_span_pcr_dup(
@@ -1118,14 +1239,16 @@ def infer_chemistry_from_streams(
             return None
         H_chk, _ = _pos_entropy_and_cov(st_cb, L_check)
         _, np_init = _cross_locus_agreement(st_cb, st_cdna, L_check, H_chk, anchor_win=8, return_stats=True)
-        if np_init < 120 and len(st_cb) >= max_pilot_reads and grow_paired_cb is not None:
+        cr_init = _bio_min_block_constant_run(st_cdna, med_lens[cdna_idx])
+        if (np_init < 120 or cr_init >= 10) and len(st_cb) >= max_pilot_reads and grow_paired_cb is not None:
             for grow_n in (64000, 160000):
                 s0_g, s1_g = grow_paired_cb(grow_n)
                 s_cb_g, s_cd_g = (s0_g, s1_g) if cb_idx == 0 else (s1_g, s0_g)
                 st_cb, st_cdna = s_cb_g, s_cd_g
                 H_chk, _ = _pos_entropy_and_cov(s_cb_g, L_check)
                 _, np_g = _cross_locus_agreement(s_cb_g, s_cd_g, L_check, H_chk, anchor_win=8, return_stats=True)
-                if np_g >= 120 or len(s_cb_g) < grow_n:
+                cr_g = _bio_min_block_constant_run(s_cd_g, med_lens[cdna_idx])
+                if (np_g >= 120 and cr_g < 10) or len(s_cb_g) < grow_n:
                     break
         L = L_check
 
@@ -1190,16 +1313,51 @@ def infer_chemistry_from_streams(
                     mode="anchor_relative_stagger", cb_stream=cb_idx, cdna_stream=cdna_idx,
                     cb_len=cb_len_s, umi_len=umi_len_s, anchor_seq=anc, anchor_spec=a_spec, anchor_relative=True,
                     pilot_reads=len(st_cb), map_rates=map_rates,
+                    cdna_median_len=int(np.median([len(s) for s in st_cdna])) if st_cdna else 0,
+                    cdna_min_block_const_run=_bio_min_block_constant_run(
+                        st_cdna, int(np.median([len(s) for s in st_cdna])) if st_cdna else 0
+                    ),
                 )
 
-        # Standard or multi-linker combinatorial (10x v2/v3/3.1/5', untrimmed 150bp R1, Drop-seq, Parse/SPLiT-seq)
+        # Standard or multi-linker combinatorial (10x v2/v3/3.1/5', untrimmed 150bp R1, Drop-seq, Parse/SPLiT-seq, PIP-seq)
         H, _ = _pos_entropy_and_cov(st_cb, L)
         is_var = H >= 1.2
         agree = _cross_locus_agreement(st_cb, st_cdna, L, H, anchor_win=8)
+        # If >= 2 genuine constant linkers (H < 0.8) separate >= 3 variable blocks, run leave-one-block-out
+        # combinatorial cross-fitting so short (6-bp) or low-cardinality split-pool tiers resolve cleanly!
+        vblocks: list[tuple[int, int]] = []
+        vi = 0
+        while vi < L:
+            if is_var[vi]:
+                vj = vi
+                while vj < L and is_var[vj]:
+                    vj += 1
+                if vj - vi >= 4:
+                    vblocks.append((vi, vj))
+                vi = vj
+            else:
+                vi += 1
+        n_const_gaps = sum(
+            1 for k in range(len(vblocks) - 1)
+            if (vblocks[k + 1][0] - vblocks[k][1]) >= 2 and bool(np.all(H[vblocks[k][1] : vblocks[k + 1][0]] < 0.80))
+        )
+        if n_const_gaps >= 2:
+            ag_lobo = _cross_locus_agreement_combinatorial_lobo(st_cb, st_cdna, L, H, vblocks)
+            if ag_lobo is not None:
+                agree = np.maximum(agree, ag_lobo)
         hi_ag = agree[is_var & (agree > 0.42)]
         cb_top = float(np.median(hi_ag)) if hi_ag.size > 0 else 0.25
         ag_thr = max(0.42, 0.5 * (0.25 + cb_top)) if (np.any(is_var) and float(np.max(agree[is_var])) > 0.50) else 0.50
         is_cb = is_var & (agree > ag_thr)
+
+        # Bridge any single non-conserved cycle (1-bp interior gap g with H[g] >= 1.0 bits) flanked by is_cb bases:
+        # real split-pool linkers are conserved low-entropy sequences (H < 0.8) or >= 4 bp UMIs, whereas a single
+        # high-entropy cycle dipping below ag_thr inside a contiguous barcode is never a 1-bp linker.
+        is_cb_bridged = is_cb.copy()
+        for g in range(1, L - 1):
+            if (not is_cb_bridged[g]) and is_cb_bridged[g - 1] and is_cb_bridged[g + 1] and H[g] >= 1.0:
+                is_cb_bridged[g] = True
+        is_cb = is_cb_bridged
 
         cb_spans: list[tuple[int, int]] = []
         i = 0
@@ -1275,6 +1433,10 @@ def infer_chemistry_from_streams(
             umi_len=umi_len_c,
             pilot_reads=len(st_cb),
             map_rates=map_rates,
+            cdna_median_len=int(np.median([len(s) for s in st_cdna])) if st_cdna else 0,
+            cdna_min_block_const_run=_bio_min_block_constant_run(
+                st_cdna, int(np.median([len(s) for s in st_cdna])) if st_cdna else 0
+            ),
         )
 
     if comb_cands:
@@ -1301,6 +1463,10 @@ def infer_chemistry_from_streams(
                 return spec_alt_full
         return spec
 
+    if streams[alt_cb]:
+        spec_alt_comb = _infer_paired_for_orientation(alt_cb, max_len=90)
+        if spec_alt_comb is not None and spec_alt_comb.mode == "combinatorial" and len(spec_alt_comb.cb_spans) >= 2:
+            return spec_alt_comb
     L_alt = min(med_lens[alt_cb], 48)
     if L_alt >= 16 and streams[alt_cb]:
         spec_alt = _infer_paired_for_orientation(alt_cb, max_len=48)

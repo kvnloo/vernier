@@ -4,20 +4,20 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.6.0** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.6.1** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
 *Explainer film (4:30, 1080p60) — recorded on v0.4.0 (prior to the 2.9–3.8× CPU speedup and unique 1-edit whitelist matching in v0.4.1–v0.4.2). Full 1080p60 master MP4 is attached to the [v0.4.2 release](https://github.com/openevidence/vernier/releases/tag/v0.4.2).*
 
-## Known limitations (0.6.0)
+## Known limitations (0.6.1)
 
 - **Compositional calling vs. depth filtering:** Without a depth knee, 0.6.0 drops 174 of 1,228 real small lymphocytes on 2M PBMC (1,054 kept + 1 new = 1,055; cosine 0.966 to soup) and reduces thinned-PBMC recall (787/476/326/8 at 60/40/20/5%; 10% varies 9–228 across draws, 91 on our seed). All barcodes stay in the unfiltered matrix with `p_cell` (`alpha / (alpha + q)`) and UMIs.
 - **Pre-filtered matrices and single-line plates:** On pre-filtered PBMC cells alone, 0.6.0 calls 781 of 1,228; on a homogeneous one-cell-line 384-well plate with zero empties (identical to constant-density Poisson), it calls 0 of 384. Use the unfiltered matrix directly on pre-filtered or single-line plates.
 - **10x Flex and non-10x protocols:** On Flex (`SRR35596074`), 0.6.0 calls 8,479 vs. 4,096 in 0.5.2 but drops 512 of 4,096 (median 675 UMI) and adds 2,203 calls under 100 UMIs (39 at <=10 UMI; 40–99 across 5 seeds, median 68; guard has no effect there). Drop-seq (100% recall + 16,835 lower-UMI beads, Jaccard 0.0719) and 8-bp plates lower mean open Jaccard from 0.6825 to 0.5997.
 - **Residual low-UMI calls and seed flips:** The split-conformal guard cuts <=10-UMI calls to 13 on multi-lane PBMC v2 (5 <=5 UMI) and 10 on PBMC v3 (8 <=5 UMI); remaining <=10-UMI calls (and 6–10-UMI single-gene bursts) come from Component A's gamma tail. Five-seed union flip share is 1.96% (2M PBMC), 2.68% (Flex), 0.41% (500k 5'), and 29.6% (8/27) on 400k PBMC.
-- **No-UMI paired-end and prefix bias:** Blind paired-end mapping exits 3 when `umi_len == 0` to block scATAC-seq (pass `--allow-unbarcoded` for rare no-UMI Smart-seq2 like `SRR15905905`). Sampling the first 2,000 reads in the non-RNA guard can also exit 3 on `null_coordsorted_prefix_bias`.
-- **Direct API, cross-species mapping, and open constants:** `call_cells_dm_gtest_native` expects raw counts (not log-normalized or binarized) and warns on `obs_names=None`. Wrong-species cross-mapping remains above STARsolo EM, full-GRCh38 mirroring leaves minor tie-break residuals, and 11 non-derived constants remain open (see `CHANGELOG.md`).
+- **No-UMI paired-end and prefix bias:** Blind paired-end mapping exits 3 when `umi_len == 0` to block scATAC-seq (pass `--allow-unbarcoded` for rare no-UMI Smart-seq2 like `SRR15905905`). Files whose constant prefix leaves <400 diverse reads inside the 160,000-read pilot still exit 3 (rescued prefix-biased files emit `droplet_ok` with confidence 0.0); standalone `probe()` multi-step pilot escalation currently applies to paired FASTQ files (`not is_sra`).
+- **Direct API, cross-species mapping, and open constants:** `call_cells_dm_gtest_native` expects raw counts (not log-normalized or binarized) and warns on `obs_names=None`. Wrong-species cross-mapping remains above STARsolo EM, full-GRCh38 mirroring leaves minor tie-break residuals, and 12 non-derived constants remain open (see `CHANGELOG.md`).
 
 ## Why VERNIER?
 
@@ -26,6 +26,25 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 74.2 s (32 cores) into 3.15 GB (SI) on disk, with 4.5×–8.2× lower peak RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.6.1
+
+- **Multi-tier combinatorial cross-fitting (4-tier split-pool / PIP-seq):** Leave-one-block-out agreement across variable blocks separated by constant linkers blindly resolves multi-tier architectures (verified live on 4-tier PIP-seq SRR24482193: 8+6+6+8 cell barcode + 12-bp UMI with a 30-bp 5'-TSO on R2) in both `probe` and `map` with zero hardcoded linkers.
+- **Windowed non-RNA guard & unified `probe`/`map` pilot:** Checking constant handles across contiguous 2,000-read windows while escalating the pilot up to 160,000 reads monotonically rescues coordinate-sorted prefix-biased RNA (up to 158,000-read prefixes; rescued files report `droplet_ok` with confidence 0.0) while continuing to reject fixed-handle ADT, TotalSeq-B/C, CMO, and CRISPR sgRNA libraries (exit 3).
+- **Non-conserved 1-bp interior barcode gap bridge:** Bridges single noisy high-entropy interior barcode cycles cleanly back into contiguous cell barcodes while leaving conserved constant-base linkers split.
+- **100% binary-compatible with v0.5.2 / v0.6.0 `VER5` indexes & bit-identical cell calling:** Zero C++ changes (`vernier_core.hpp` and `vernier_quant.hpp` unchanged vs. v0.6.0); GRCh38 `VER5` loads with 0 warnings and exact 0.0 count and `p_cell` diff on 2M PBMC, preserving community YAML-fallback improvements for tagged entries and quoted comments.
+
+| Verification Check (GRCh38 `VER5`, zero flags) | v0.6.0 | v0.6.1 |
+|---|---:|---:|
+| Live 4-tier PIP-seq SRR24482193 blind `probe` / `map` CB tiers (bp, conf) | 1 tier (8 bp, conf 0.027) | 4 tiers (28 bp, conf 0.8681) |
+| Open `null_coordsorted_prefix_bias` `probe` / `map` exit code | 3 / 3 | 0 / 0 |
+| Open `null_coordsorted_prefix_bias` barcodes recovered | 0 | 32380 |
+| Non-conserved 1-bp noisy barcode gap (16-bp CB recovered) | 15 bp split | 16 bp contiguous |
+| `VER5` cross-version parity (v0.6.0 `.vidx` in v0.6.1, 2M PBMC) | — | 0.0 max diff / 0 flips |
+| Open pack `eval/vernier` blind exact layouts & null suite | 7/7 & 13/13 | 7/7 & 13/13 |
+| Open pack `eval/vernier` mean barcode Jaccard (7 datasets) | 0.5997 | 0.5997 |
+| 2M PBMC count & `p_cell` max abs diff vs. v0.6.0 | 0.0 | 0.0 |
+| 10x Flex SRR35596074 count & `p_cell` max abs diff vs. v0.6.0 | 0.0 | 0.0 |
 
 ## What's new in v0.6.0
 
@@ -246,7 +265,7 @@ Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026vernier,
   author  = {Tarashansky, Alexander},
   title   = {VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier},
-  version = {0.6.0},
+  version = {0.6.1},
   year    = {2026},
   url     = {https://github.com/openevidence/vernier}
 }

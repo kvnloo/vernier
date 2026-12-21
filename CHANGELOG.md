@@ -2,6 +2,15 @@
 
 All notable changes to VERNIER. Historical v0.4.x–v0.5.1 numbers come from [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.5.2+ deltas come from the release verification tables and release notes.
 
+## v0.6.1 (2026-12-21)
+
+### Fixed & Improved
+- **Multi-tier combinatorial leave-one-block-out cross-fitting (`chemistry.py`, `_probe.py`):** When `>= 2` genuine constant linkers (`H < 0.80`) separate `>= 3` variable barcode blocks, leave-one-block-out cross-locus agreement across all other variable blocks blindly recovers full multi-tier split-pool layouts (verified live with staged receipt on 4-tier PIP-seq `SRR24482193`: `cb_spans=[[0,8],[11,17],[20,26],[31,39]]` `28 bp`, `umi=[39,51]` `12 bp`, `probe` `droplet_ok` `exit 0` `conf=0.8681` vs. 1-tier `[[31,39]]` `8 bp` `conf=0.027` in `v0.6.0`), paired with `alt_cb` combinatorial fallback when the primary stream returns `None`.
+- **Windowed non-RNA guard & unified `probe()`/`map()` pilot (`chemistry.py`, `_probe.py`, `pipeline.py`):** Computes the constant-handle run across contiguous `2,000`-read windows and escalates the pilot (`10k -> 64k -> 160k`) whenever `const_run >= 10`. Monotonically rescues coordinate-sorted prefix-biased RNA up to `158,000`-read prefixes (`9.6k`, `19k`, `62k`, `150k`, `158k` all exit `0`, `170k` exits `3`; real `null_coordsorted_prefix_bias` exits `0` in both `probe` and `map` with `32,380` barcodes recovered and `confidence = 0.0`) while continuing to reject fixed-handle ADT, TotalSeq-B/C, CMO, and CRISPR sgRNA libraries (`exit 3`). Note: `grow_paired_cb` escalation in standalone `probe()` currently applies to paired FASTQ files (`not is_sra`).
+- **Non-conserved 1-bp interior barcode gap bridge (`chemistry.py`):** Bridges single noisy high-entropy interior barcode cycles (`H >= 1.0` bits) cleanly back into contiguous cell barcodes while leaving conserved constant-base linkers split.
+- **100% `VER5` binary compatibility & bit-exact cell-calling parity (`0` bytes C++ diff vs. `v0.6.0`):** Both `vernier_core.hpp` and `vernier_quant.hpp` are unchanged vs. `v0.6.0` (`22a81ef1`). Existing `v0.5.2`/`v0.6.0` `VER5` indexes load with `0` warnings and `0.0` `max |dX|` / `0.0` `max |dp_cell|` / `0` called-cell flips on 2M PBMC and 10x Flex. Preserves community YAML-fallback enhancements from PR #7.
+- **Open constant inventory:** 12 open non-derived constants (`11` carried from `v0.6.0` plus `n_const_gaps >= 2` constant linkers for multi-tier combinatorial LOBO in `chemistry.py`).
+
 ## v0.6.0 (2026-12-20)
 
 ### Added

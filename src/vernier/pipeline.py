@@ -165,19 +165,22 @@ class Vernier:
                 and chem.mode in ("standard_droplet", "combinatorial", "anchor_relative_stagger")
                 and chem.cb_len > 0
             ):
-                from ._probe import _bio_max_constant_run
-                from .chemistry import _read_fq_sample
-                cdna_idx = 1 - int(chem.cb_stream or 0)
-                if is_sra:
-                    _, bio_streams = probe_fastqs_native([str(sra_path)], None, max_reads=20000, pilot_cap=2000)
-                    bio_seqs = bio_streams[cdna_idx] if cdna_idx < len(bio_streams) else []
-                else:
-                    cdna_p = r2_list[0] if cdna_idx == 1 else r1_list[0]
-                    bio_seqs = _read_fq_sample(cdna_p, max_reads=2000)
-                if bio_seqs:
-                    lens_b = sorted(len(s) for s in bio_seqs)
-                    cdna_med = int(lens_b[len(lens_b) // 2])
-                    const_run = _bio_max_constant_run(bio_seqs, cdna_med)
+                from .chemistry import _bio_min_block_constant_run, _read_fq_sample
+                cdna_med = int(getattr(chem, "cdna_median_len", 0) or 0)
+                const_run = int(getattr(chem, "cdna_min_block_const_run", 0) or 0)
+                if cdna_med <= 0:
+                    cdna_idx = 1 - int(chem.cb_stream or 0)
+                    if is_sra:
+                        _, bio_streams = probe_fastqs_native([str(sra_path)], None, max_reads=20000, pilot_cap=2000)
+                        bio_seqs = bio_streams[cdna_idx] if cdna_idx < len(bio_streams) else []
+                    else:
+                        cdna_p = r2_list[0] if cdna_idx == 1 else r1_list[0]
+                        bio_seqs = _read_fq_sample(cdna_p, max_reads=max(2000, int(chem.pilot_reads or 2000)))
+                    if bio_seqs:
+                        lens_b = sorted(len(s) for s in bio_seqs)
+                        cdna_med = int(lens_b[len(lens_b) // 2])
+                        const_run = _bio_min_block_constant_run(bio_seqs, cdna_med)
+                if cdna_med > 0:
                     if chem.umi_len == 0 or cdna_med < 30 or const_run >= 10:
                         raise UnresolvedChemistryError(
                             f"VERNIER detected a non-RNA short-tag/fixed-oligo or no-UMI library "

@@ -14,7 +14,10 @@ from .chemistry import (
     detect_tso_concatemer,
     ChemistrySpec,
     _cross_locus_agreement,
+    _bio_min_block_constant_run,
+    _cross_locus_agreement_combinatorial_lobo,
     _pos_entropy_and_cov,
+    _read_fq_paired_sample,
     infer_chemistry_from_streams,
 )
 
@@ -47,29 +50,6 @@ def _normalize_probe_inputs(
     if len(items) == 2:
         return [items[0]], [items[1]]
     raise ValueError(f"Expected 1 or 2 FASTQ streams (or (r1_lanes, r2_lanes)), got {len(items)}")
-
-
-def _bio_max_constant_run(seqs: Sequence[str], max_len: int, sample_n: int = 4000) -> int:
-    """Return the longest contiguous run of position-locked low-entropy cycles (H < 0.8 bits)
-    in the biological mate. Fixed-architecture synthetic oligos (TotalSeq-A/B/C ADT, HTO,
-    CRISPR sgRNA scaffolds) carry >= 10 bp of conserved capture handle/scaffold/adapter,
-    whereas randomly fragmented transcriptome cDNA has high entropy (H >= 1.5) throughout."""
-    L = min(max_len, 150)
-    if L < 10 or len(seqs) < 20:
-        return 0
-    step = max(1, len(seqs) // sample_n)
-    sample = seqs[::step][:sample_n]
-    H, cov = _pos_entropy_and_cov(sample, L)
-    best = 0
-    cur = 0
-    for i in range(L):
-        if cov[i] >= 0.50 and H[i] < 0.80:
-            cur += 1
-            if cur > best:
-                best = cur
-        else:
-            cur = 0
-    return best
 
 
 def _extract_split_pool_linkers(seqs: Sequence[str], cb_spans: Sequence[tuple[int, int]]) -> list[dict[str, Any]]:
@@ -106,6 +86,10 @@ def _droplet_confidence(spec: ChemistrySpec, streams: list[list[str]]) -> float:
         return 0.0
     H, _ = _pos_entropy_and_cov(st_cb, L)
     ag = _cross_locus_agreement(st_cb, st_cdna, L, H, anchor_win=8)
+    if spec.mode == "combinatorial" and len(spec.cb_spans) >= 2:
+        ag_l = _cross_locus_agreement_combinatorial_lobo(st_cb, st_cdna, L, H, spec.cb_spans)
+        if ag_l is not None:
+            ag = np.maximum(ag, ag_l)
     cb_pos = [p for a, b in spec.cb_spans for p in range(a, min(b, L))]
     if not cb_pos:
         return 0.0
@@ -269,6 +253,11 @@ def probe(
 
     pilot_limit = min(10000, max(1, len(streams[0])))
     infer_streams = [st[:pilot_limit] for st in streams]
+    grow_cb = None
+    if is_paired and (not bool(stats.get("is_sra", False))) and r2_paths is not None:
+        r1_p0 = [Path(p) for p in r1_paths]
+        r2_p0 = [Path(p) for p in r2_paths]
+        grow_cb = lambda gn: _read_fq_paired_sample(r1_p0, r2_p0, gn)[:2]
     spec: ChemistrySpec | None = None
     infer_err: str | None = None
     try:
@@ -278,7 +267,7 @@ def probe(
             max_pilot_reads=pilot_limit,
             skipped_n_head=bool(stats.get("skipped_n_head", False)),
             is_multi_file=(len(r1_paths) > 1),
-            grow_paired_cb=None,
+            grow_paired_cb=grow_cb,
         )
     except ValueError as exc:
         infer_err = str(exc)
@@ -354,8 +343,16 @@ def probe(
         base_out["barcode_mate"] = bc_mate
         cdna_idx = 0 if not is_paired else (1 - int(spec.cb_stream or 0))
         bio_seqs = streams[cdna_idx]
-        cdna_med = int(st_list[cdna_idx].get("median", 0)) if cdna_idx < len(st_list) else 0
-        const_run = _bio_max_constant_run(bio_seqs, cdna_med) if is_paired else 0
+        cdna_med = (
+            int(spec.cdna_median_len)
+            if spec.cdna_median_len > 0
+            else (int(st_list[cdna_idx].get("median", 0)) if cdna_idx < len(st_list) else 0)
+        )
+        const_run = (
+            int(spec.cdna_min_block_const_run)
+            if (is_paired and spec.cdna_median_len > 0)
+            else (_bio_min_block_constant_run(bio_seqs, cdna_med) if is_paired else 0)
+        )
         is_no_umi_atac = (spec.umi_len == 0)
         is_short_tag = is_paired and (cdna_med < 30 or const_run >= 10)
         if is_no_umi_atac or is_short_tag:
@@ -389,7 +386,7 @@ def probe(
         med0 = int(st_list[0].get("median", 0)) if len(st_list) >= 1 else 0
         med1 = int(st_list[1].get("median", 0)) if len(st_list) >= 2 else 0
         bio_idx = 1 if med1 >= med0 else 0
-        bio_const_run = _bio_max_constant_run(streams[bio_idx], max(med0, med1))
+        bio_const_run = _bio_min_block_constant_run(streams[bio_idx], max(med0, med1))
         if (med0 < 30 and med1 < 30) or (infer_err is not None and bio_const_run >= 10):
             base_out["status"] = "atac_or_short_tag_only"
             base_out["exit_code"] = EXIT_UNSUPPORTED
