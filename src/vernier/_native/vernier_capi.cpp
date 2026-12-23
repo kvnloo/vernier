@@ -3010,7 +3010,11 @@ extern "C" int64_t vernier_call_cells_dm_gtest(
     const uint64_t* obs_hashes,
     float* out_p_cell
 ) {
-    if (n_obs <= 0 || n_genes <= 0 || !indptr || !indices || !data || !out_p_cell) return 0;
+    if (n_obs <= 0 || !out_p_cell) return 0;
+    if (n_genes <= 0 || !indptr || ((!indices || !data) && indptr[n_obs] > 0)) {
+        std::fill_n(out_p_cell, static_cast<size_t>(n_obs), 0.0f);
+        return 0;
+    }
     std::vector<float> p_vec;
     std::vector<uint8_t> is_vec;
     int64_t called = vernier::call_cells_dm_gtest_csr(
