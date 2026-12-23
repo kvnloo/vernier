@@ -114,6 +114,11 @@ class ChemistrySpec:
     cdna_median_len: int = 0
     cdna_min_block_const_run: int = 0
 
+    def __post_init__(self) -> None:
+        # Reads are matched in the T alphabet, so anchors from a seqspec or saved layout must be too.
+        self.anchor_seq = _canon_seq(self.anchor_seq)
+        self.anchor_spec = _canon_seq(self.anchor_spec)
+
     def to_dict(self) -> dict:
         return {
             "mode": self.mode,
@@ -162,6 +167,11 @@ class ChemistrySpec:
         )
 
 
+def _canon_seq(line: str) -> str:
+    """Canonical read alphabet shared with the native FASTQ reader: uppercase, RNA 'U' spelled 'T'."""
+    return line.strip().upper().replace("U", "T")
+
+
 def _open_fq(path: str | Path):
     return gzip.open(path, "rt") if str(path).endswith(".gz") else open(path, "r")
 
@@ -180,7 +190,7 @@ def _read_fq_sample(path: str | Path | Sequence[str | Path], max_reads: int = 15
                 h = f.readline()
                 if not h:
                     break
-                s = f.readline().strip().upper()
+                s = _canon_seq(f.readline())
                 f.readline()
                 f.readline()
                 if s:
@@ -224,8 +234,8 @@ def _read_fq_paired_sample(
                 h1 = f1.readline()
                 if not h0 or not h1:
                     break
-                s0 = f0.readline().strip().upper()
-                s1 = f1.readline().strip().upper()
+                s0 = _canon_seq(f0.readline())
+                s1 = _canon_seq(f1.readline())
                 f0.readline(); f0.readline()
                 f1.readline(); f1.readline()
                 if not s0 or not s1:
