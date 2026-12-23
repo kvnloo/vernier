@@ -681,7 +681,7 @@ def call_cells_dm_gtest_native(
         )
     oh_arr = _fnv1a_obs_hashes(obs_names) if obs_names is not None else None
     oh_ptr = oh_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if oh_arr is not None else ctypes.POINTER(ctypes.c_uint64)()
-    out = np.empty(n_obs, dtype=np.float32)
+    out = np.zeros(n_obs, dtype=np.float32)
     nt = int(n_threads) if int(n_threads) > 0 else max(1, min(32, os.cpu_count() or 1))
     fn(
         n_obs, n_genes,

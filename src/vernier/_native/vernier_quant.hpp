@@ -1070,7 +1070,7 @@ static inline int64_t call_cells_dm_gtest_csr(
 ) {
     out_p_cell.assign(n_obs, 0.0f);
     out_is_cell.assign(n_obs, 0);
-    if (n_obs == 0) return 0;
+    if (n_obs == 0 || n_genes == 0) return 0;
     if (n_obs < 20 || n_genes < 2) {
         out_p_cell.assign(n_obs, 1.0f);
         out_is_cell.assign(n_obs, 1);
@@ -1093,24 +1093,56 @@ static inline int64_t call_cells_dm_gtest_csr(
     std::vector<uint64_t> row_hash(n_obs, 0ULL);
     int u_max = 0;
 
+    std::vector<std::pair<uint32_t, double>> row_buf;
     for (size_t i = 0; i < n_obs; ++i) {
-        indptr[i] = indices.size();
-        double ui = 0.0;
-        uint64_t h = 14695981039346656037ULL;
+        const size_t row_start = indices.size();
+        indptr[i] = row_start;
+        bool canonical = true;
+        uint32_t prev_g = 0;
         for (int64_t k = csr_indptr[i]; k < csr_indptr[i + 1]; ++k) {
             float fv = csr_data[k];
-            if (!(fv > 0.0f)) continue;
-            uint32_t g = static_cast<uint32_t>(csr_indices[k]);
-            if (g >= n_genes) continue;
+            if (!std::isfinite(fv) || !(fv > 0.0f)) continue;
+            int32_t raw_g = csr_indices[k];
+            if (raw_g < 0 || static_cast<size_t>(raw_g) >= n_genes) continue;
+            uint32_t g = static_cast<uint32_t>(raw_g);
+            if (indices.size() > row_start && g <= prev_g) canonical = false;
+            prev_g = g;
+            indices.push_back(g);
+            data.push_back(double(fv));
+        }
+        if (!canonical) {
+            const size_t row_end = indices.size();
+            row_buf.clear();
+            row_buf.reserve(row_end - row_start);
+            for (size_t p = row_start; p < row_end; ++p) row_buf.emplace_back(indices[p], data[p]);
+            std::sort(row_buf.begin(), row_buf.end(), [](const auto& a, const auto& b) {
+                return a.first < b.first;
+            });
+            size_t w = row_start;
+            for (const auto& kv : row_buf) {
+                if (w > row_start && indices[w - 1] == kv.first) {
+                    data[w - 1] += kv.second;
+                } else {
+                    indices[w] = kv.first;
+                    data[w] = kv.second;
+                    ++w;
+                }
+            }
+            indices.resize(w);
+            data.resize(w);
+        }
+        double ui = 0.0;
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t p = row_start; p < indices.size(); ++p) {
+            uint32_t g = indices[p];
+            double c = data[p];
             if (!obs_hashes) {
+                float fv = static_cast<float>(c);
                 uint32_t fbits = 0;
                 std::memcpy(&fbits, &fv, sizeof(uint32_t));
                 h ^= (static_cast<uint64_t>(g) << 32) ^ static_cast<uint64_t>(fbits);
                 h *= 1099511628211ULL;
             }
-            double c = double(fv);
-            indices.push_back(g);
-            data.push_back(c);
             ui += c;
             All_raw[g] += c;
         }

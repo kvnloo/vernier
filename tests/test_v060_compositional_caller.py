@@ -509,3 +509,90 @@ def test_v060_obs_names_none_warns_and_max_junc_anc_bounded(tmp_path: Path):
     out = tmp_path / "rep.tsv"
     v.index.align_fastq(str(fq), str(out), protocol_strand=1, n_threads=2)
     assert out.exists() and len(out.read_text().splitlines()) >= 1
+
+
+def test_v061_caller_noncanonical_csr_inf_and_zero_genes():
+    """Compositional caller must be invariant to duplicate/unsorted CSR entries, ignore +Inf, and zero-fill n_genes==0."""
+    import ctypes
+    import numpy as np
+    import pytest
+    import scipy.sparse as sp
+    from vernier._native_bridge import get_lib, call_cells_dm_gtest_native
+
+    rng = np.random.default_rng(123)
+    G = 120
+    p_amb = rng.dirichlet(np.ones(G) * 0.5)
+    p_cell = rng.dirichlet(np.ones(G) * 0.2)
+    X_canon = sp.csr_matrix(
+        np.vstack([rng.multinomial(300, p_cell, size=40), rng.multinomial(15, p_amb, size=200)]).astype(np.float32)
+    )
+    X_canon.sort_indices()
+    obs = [f"BC{i:04d}" for i in range(X_canon.shape[0])]
+    p_ref = call_cells_dm_gtest_native(X_canon, fdr_alpha=0.01, n_mc=256, mc_seed=42, n_threads=2, obs_names=obs)
+
+    # 1. Duplicate (row, col) CSR entries splitting counts into two halves must match canonical CSR exactly
+    d_dup, i_dup, p_dup = [], [], [0]
+    for r in range(X_canon.shape[0]):
+        a, b = X_canon.indptr[r], X_canon.indptr[r + 1]
+        for k in range(a, b):
+            v = float(X_canon.data[k])
+            g = int(X_canon.indices[k])
+            if v >= 2.0:
+                h1 = float(int(v) // 2)
+                d_dup.extend([h1, v - h1])
+                i_dup.extend([g, g])
+            else:
+                d_dup.append(v)
+                i_dup.append(g)
+        p_dup.append(len(d_dup))
+    X_dup = sp.csr_matrix(
+        (np.array(d_dup, dtype=np.float32), np.array(i_dup, dtype=np.int32), np.array(p_dup, dtype=np.int64)),
+        shape=X_canon.shape,
+    )
+    assert not X_dup.has_canonical_format
+    p_from_dup = call_cells_dm_gtest_native(X_dup, fdr_alpha=0.01, n_mc=256, mc_seed=42, n_threads=2, obs_names=obs)
+    assert np.array_equal(p_from_dup, p_ref), f"Duplicate CSR drift: max_diff={np.max(np.abs(p_from_dup - p_ref))}"
+
+    # 2. Unsorted column indices must match canonical CSR with both obs_names and obs_names=None
+    i_uns, d_uns = X_canon.indices.copy(), X_canon.data.copy()
+    for r in range(X_canon.shape[0]):
+        a, b = X_canon.indptr[r], X_canon.indptr[r + 1]
+        i_uns[a:b] = i_uns[a:b][::-1]
+        d_uns[a:b] = d_uns[a:b][::-1]
+    X_uns = sp.csr_matrix((d_uns, i_uns, X_canon.indptr.copy()), shape=X_canon.shape)
+    X_uns.has_sorted_indices = False
+    with pytest.warns(UserWarning, match="obs_names=None"):
+        p_anon_ref = call_cells_dm_gtest_native(X_canon, fdr_alpha=0.01, n_mc=256, mc_seed=42, n_threads=2, obs_names=None)
+    with pytest.warns(UserWarning, match="obs_names=None"):
+        p_anon_uns = call_cells_dm_gtest_native(X_uns, fdr_alpha=0.01, n_mc=256, mc_seed=42, n_threads=2, obs_names=None)
+    assert np.array_equal(p_anon_uns, p_anon_ref), f"Unsorted CSR drift: max_diff={np.max(np.abs(p_anon_uns - p_anon_ref))}"
+
+    # 3. Non-finite +Inf entry must be ignored like NaN/zero instead of corrupting unrelated barcodes
+    X_inf = X_canon.copy()
+    k0 = int(X_inf.indptr[100])
+    X_clean = X_canon.copy()
+    X_clean.data[k0] = 0.0
+    X_inf.data[k0] = np.float32(np.inf)
+    p_clean = call_cells_dm_gtest_native(X_clean, fdr_alpha=0.01, n_mc=256, mc_seed=42, n_threads=2, obs_names=obs)
+    p_inf = call_cells_dm_gtest_native(X_inf, fdr_alpha=0.01, n_mc=256, mc_seed=42, n_threads=2, obs_names=obs)
+    assert np.array_equal(p_inf, p_clean), f"+Inf entry drift: max_diff={np.max(np.abs(p_inf - p_clean))}"
+
+    # 4. n_genes == 0 must zero-initialize out_p_cell in both Python and C ABI
+    X_zero_g = sp.csr_matrix((16, 0), dtype=np.float32)
+    p_zg = call_cells_dm_gtest_native(X_zero_g, fdr_alpha=0.01, n_mc=64, mc_seed=42, n_threads=1, obs_names=[f"Z{i}" for i in range(16)])
+    assert p_zg.shape == (16,) and np.all(p_zg == 0.0)
+    lib = get_lib()
+    fn = lib.vernier_call_cells_dm_gtest
+    out_poison = np.full(16, 999.0, dtype=np.float32)
+    ip0 = np.zeros(17, dtype=np.int64)
+    ix0 = np.zeros(0, dtype=np.int32)
+    da0 = np.zeros(0, dtype=np.float32)
+    called = fn(
+        16, 0,
+        ip0.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ix0.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        da0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        0.01, 64, 42, 1, ctypes.POINTER(ctypes.c_uint64)(),
+        out_poison.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+    )
+    assert called == 0 and np.all(out_poison == 0.0)
