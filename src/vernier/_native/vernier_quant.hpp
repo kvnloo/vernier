@@ -1,7 +1,10 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <exception>
+#include <memory>
 #include <random>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -121,6 +124,37 @@ struct VecU32Hash {
         return static_cast<size_t>(h);
     }
 };
+
+// Open-addressing map from 64-bit keys to 64-bit values. Built by one thread, then read by many.
+struct U64Map {
+    struct Slot { uint64_t key, val; };
+    std::vector<Slot> t;
+    std::vector<uint8_t> used;
+    size_t n = 0, mask = 0;
+    size_t size() const { return n; }
+    static inline uint64_t hash(uint64_t k) { return q_mix64(k ^ 0x9e3779b97f4a7c15ULL); }
+    void grow() {
+        std::vector<Slot> o; std::vector<uint8_t> ou;
+        o.swap(t); ou.swap(used);
+        const size_t cap = o.empty() ? 64 : o.size() * 2;
+        t.resize(cap); used.assign(cap, 0); mask = cap - 1; n = 0;
+        for (size_t i = 0; i < o.size(); ++i) if (ou[i]) put(o[i].key, o[i].val);
+    }
+    void put(uint64_t k, uint64_t v) {
+        if (2 * (n + 1) > t.size()) grow();
+        size_t i = hash(k) & mask;
+        while (used[i]) { if (t[i].key == k) { t[i].val = v; return; } i = (i + 1) & mask; }
+        used[i] = 1; t[i] = {k, v}; ++n;
+    }
+    inline const uint64_t* find(uint64_t k) const {
+        if (t.empty()) return nullptr;
+        size_t i = hash(k) & mask;
+        while (used[i]) { if (t[i].key == k) return &t[i].val; i = (i + 1) & mask; }
+        return nullptr;
+    }
+};
+
+struct FileCloser { void operator()(FILE* f) const { std::fclose(f); } };
 
 // Bounded-RAM Barcode-Hash Sharded Accumulator:
 //   - Keeps records in RAM for small runs (<= spill_threshold, default 4M mapped reads = 128 MB -> zero disk overhead!)
@@ -398,6 +432,38 @@ struct MolAccumulator {
         total_recs++;
         if (!spilled && total_recs >= spill_threshold) trigger_spill();
         else if (spilled && shard_bufs[sh].size() >= 8192) flush_shard_to_disk(sh);
+    }
+
+    // Run f(shard, records, n) over all raw records, several shards at a time, in pieces of a few MB.
+    template <typename F>
+    void for_each_raw_shard(int nt, F&& f) const {
+        (void)nt;
+        std::exception_ptr err = nullptr;
+        #pragma omp parallel num_threads(std::max(1, std::min<int>(nt, N_SHARDS)))
+        {
+            std::vector<PackedRec> buf;
+            #pragma omp for schedule(dynamic, 1)
+            for (uint32_t sh = 0; sh < N_SHARDS; ++sh) {
+                try {
+                    if (!spilled) { f(sh, shard_bufs[sh].data(), shard_bufs[sh].size()); continue; }
+                    if (shard_paths[sh].empty() || shard_disk_recs[sh] == 0) continue;
+                    const std::unique_ptr<FILE, FileCloser> file(std::fopen(shard_paths[sh].c_str(), "rb"));
+                    if (!file) throw std::runtime_error("Cannot open VERNIER raw spill shard for read: " + shard_paths[sh]);
+                    if (buf.empty()) buf.resize(65536);
+                    uint64_t left = shard_disk_recs[sh];
+                    while (left > 0) {
+                        const size_t n = std::fread(buf.data(), sizeof(PackedRec), static_cast<size_t>(std::min<uint64_t>(left, buf.size())), file.get());
+                        if (n == 0) throw std::runtime_error("Truncated quantification spill shard read");
+                        f(sh, buf.data(), n);
+                        left -= n;
+                    }
+                } catch (...) {
+                    #pragma omp critical(vernier_shard_err)
+                    { if (!err) err = std::current_exception(); }
+                }
+            }
+        }
+        if (err) std::rethrow_exception(err);
     }
 
     // Load all records of raw shard `sh` into `out` (zero-copy move if in-memory, fread if spilled)
@@ -783,6 +849,62 @@ static inline double comp_xlogx(double x) {
     return (x > 0.0) ? (x * std::log(x)) : 0.0;
 }
 
+// Poisson draws for a fixed list of means, sorted from large to small. Same algorithm and same use of the random stream as
+// drawing std::poisson_distribution<int>(mean)(rng) for each mean in turn; the constants of each mean are computed once.
+struct CompPoissonList {
+    std::vector<std::poisson_distribution<int>::param_type> big;   // means >= 12: rejection sampling
+    std::vector<uint64_t> zero;                                    // means < 12: the draw is 0 iff the raw random word <= zero
+    std::vector<double> thr;                                       //             product-of-uniforms threshold exp(-mean)
+    static inline double unit(uint64_t r) {                        // r / 2^64, rounded to nearest, kept below 1
+        const double d = (r >> 56) ? 2.0 * double(static_cast<int64_t>((r >> 1) | (r & 1ULL))) : double(static_cast<int64_t>(r));
+        const double x = d * 0x1p-64;
+        return (x >= 1.0) ? 0x1.fffffffffffffp-1 : x;
+    }
+    void set(const std::vector<double>& p, double mult) {
+        big.clear(); zero.clear(); thr.clear();
+        size_t g = 0;
+        for (; g < p.size() && mult * p[g] >= 12.0; ++g) big.emplace_back(mult * p[g]);
+#if defined(__GLIBCXX__)
+        zero.reserve(p.size() - g); thr.reserve(p.size() - g);
+        for (; g < p.size(); ++g) {
+            const double t = std::exp(-(mult * p[g]));
+            uint64_t z = ~0ULL;
+            if (t < 1.0) {
+                z = static_cast<uint64_t>(t * 0x1p64);
+                const uint64_t half = z >> 54;                     // up to half a unit in the last place rounds down to t
+                z += half;
+                while (unit(z) > t) --z;
+                while (z != ~0ULL && unit(z + 1) <= t) ++z;
+            }
+            zero.push_back(z); thr.push_back(t);
+        }
+#else
+        for (; g < p.size(); ++g) big.emplace_back(mult * p[g]);
+#endif
+    }
+    template <typename F>
+    inline void draw(std::mt19937_64& rng, F&& take) const {       // take(g, count) for every g in order
+        size_t g = 0;
+        for (; g < big.size(); ++g) take(g, std::poisson_distribution<int>(big[g])(rng));
+        for (size_t j = 0; j < zero.size(); ++j, ++g) {
+            const uint64_t r = rng();
+            if (r <= zero[j]) { take(g, 0); continue; }
+            double prod = unit(r);
+            int x = 1;
+            do { prod *= unit(rng()); ++x; } while (prod > thr[j]);
+            take(g, x - 1);
+        }
+    }
+};
+
+// x log x for small integers, from the same expression as comp_xlogx.
+struct CompXlogxTable {
+    static constexpr int N = 8192;
+    double v[N];
+    CompXlogxTable() { for (int i = 0; i < N; ++i) v[i] = comp_xlogx(double(i)); }
+    inline double operator()(int64_t x) const { return (x < N) ? v[x] : comp_xlogx(double(x)); }
+};
+
 struct CompAliasTable {
     int n = 0;
     std::vector<double> prob;
@@ -810,13 +932,27 @@ struct CompAliasTable {
         }
         for (int g : large) prob[static_cast<size_t>(g)] = 1.0;
         for (int l : small) prob[static_cast<size_t>(l)] = 1.0;
+        cut.resize(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            const double t = std::ceil(prob[static_cast<size_t>(i)] * 4294967296.0);  // keep i iff the low word < t
+            if (t >= 4294967296.0) { cut[static_cast<size_t>(i)] = {0xFFFFFFFFU, i}; continue; }
+            cut[static_cast<size_t>(i)] = {static_cast<uint32_t>(std::max(0.0, t)), alias[static_cast<size_t>(i)]};
+        }
+        inv = ~0ULL / static_cast<uint64_t>(n) + 1ULL;
     }
+    struct Cut { uint32_t below; int32_t other; };
+    std::vector<Cut> cut;
+    uint64_t inv = 0;                                              // for the remainder of a 32-bit word by n
     inline int sample(uint64_t& state) const {
         state ^= state >> 12; state ^= state << 25; state ^= state >> 27;
-        uint64_t r = state * 2685821657736338717ULL;
-        int i = static_cast<int>((r >> 32) % static_cast<uint64_t>(n));
-        double u = static_cast<double>(r & 0xFFFFFFFFULL) * (1.0 / 4294967296.0);
-        return (u < prob[static_cast<size_t>(i)]) ? i : alias[static_cast<size_t>(i)];
+        const uint64_t r = state * 2685821657736338717ULL;
+#if defined(__SIZEOF_INT128__)
+        const int i = (n > 1) ? static_cast<int>((static_cast<unsigned __int128>(inv * (r >> 32)) * static_cast<uint64_t>(n)) >> 64) : 0;
+#else
+        const int i = static_cast<int>((r >> 32) % static_cast<uint64_t>(n));
+#endif
+        const Cut c = cut[static_cast<size_t>(i)];
+        return (static_cast<uint32_t>(r) < c.below) ? i : c.other;
     }
 };
 
@@ -1395,6 +1531,17 @@ static inline int64_t call_cells_dm_gtest_csr(
             if (grid[static_cast<size_t>(gi)] <= max_walk) d2g[static_cast<size_t>(grid[static_cast<size_t>(gi)])] = gi;
         }
 
+        // Poisson constants: the ambient pool, and every depth so large that drawing gene by gene is cheaper than molecule by molecule
+        static const CompXlogxTable xlogx;
+        CompPoissonList pool_draw;
+        pool_draw.set(p_act, M_sim_eff);
+        std::vector<CompPoissonList> deep_draw(static_cast<size_t>(n_grid));
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+        for (int gi = 0; gi < n_grid; ++gi) {
+            const int nu = grid[static_cast<size_t>(gi)];
+            if (nu > max_walk && nu >= G_act / 2) deep_draw[static_cast<size_t>(gi)].set(p_act, double(nu));
+        }
+
         #pragma omp parallel num_threads(nt)
         {
             std::vector<int> A_sim(static_cast<size_t>(G_act), 0), cnt(static_cast<size_t>(G_act), 0), touched;
@@ -1404,11 +1551,7 @@ static inline int64_t call_cells_dm_gtest_csr(
                 uint64_t seed_r = mc_seed ^ 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(r + 1 + it * 100003) * 0xbf58476d1ce4e5b9ULL);
                 std::mt19937_64 prng(seed_r);
                 int64_t M_sim = 0;
-                for (int g = 0; g < G_act; ++g) {
-                    int a = std::poisson_distribution<int>(M_sim_eff * p_act[static_cast<size_t>(g)])(prng);
-                    A_sim[static_cast<size_t>(g)] = a;
-                    M_sim += a;
-                }
+                pool_draw.draw(prng, [&](size_t g, int a) { A_sim[g] = a; M_sim += a; });
                 if (M_sim < 2) M_sim = 2;
                 if (max_walk > 0) {
                     double cur_sum = 0.0;
@@ -1418,9 +1561,9 @@ static inline int64_t call_cells_dm_gtest_csr(
                         int nc = oc + 1;
                         if (oc == 0) touched.push_back(g);
                         cnt[static_cast<size_t>(g)] = nc;
-                        double ag = double(A_sim[static_cast<size_t>(g)]);
-                        double old_t = (oc > 0) ? (comp_xlogx(double(oc)) + comp_xlogx(ag) - comp_xlogx(double(oc) + ag)) : 0.0;
-                        double new_t = comp_xlogx(double(nc)) + comp_xlogx(ag) - comp_xlogx(double(nc) + ag);
+                        const int ag = A_sim[static_cast<size_t>(g)];
+                        double old_t = (oc > 0) ? (xlogx(oc) + xlogx(ag) - xlogx(int64_t(oc) + ag)) : 0.0;
+                        double new_t = xlogx(nc) + xlogx(ag) - xlogx(int64_t(nc) + ag);
                         cur_sum += (new_t - old_t);
                         int gi = d2g[static_cast<size_t>(t)];
                         if (gi >= 0) {
@@ -1442,22 +1585,20 @@ static inline int64_t call_cells_dm_gtest_csr(
                             cnt[static_cast<size_t>(g)]++;
                         }
                         for (int g : touched) {
-                            double cg = double(cnt[static_cast<size_t>(g)]);
-                            double ag = double(A_sim[static_cast<size_t>(g)]);
-                            s += comp_xlogx(cg) + comp_xlogx(ag) - comp_xlogx(cg + ag);
+                            const int cg = cnt[static_cast<size_t>(g)], ag = A_sim[static_cast<size_t>(g)];
+                            s += xlogx(cg) + xlogx(ag) - xlogx(int64_t(cg) + ag);
                             cnt[static_cast<size_t>(g)] = 0;
                         }
                         touched.clear();
                     } else {
                         int64_t nu_act = 0;
-                        for (int g = 0; g < G_act; ++g) {
-                            int c = std::poisson_distribution<int>(double(nu) * p_act[static_cast<size_t>(g)])(prng);
+                        deep_draw[static_cast<size_t>(gi)].draw(prng, [&](size_t g, int c) {
                             if (c > 0) {
                                 nu_act += c;
-                                double ag = double(A_sim[static_cast<size_t>(g)]);
-                                s += comp_xlogx(double(c)) + comp_xlogx(ag) - comp_xlogx(double(c) + ag);
+                                const int ag = A_sim[g];
+                                s += xlogx(c) + xlogx(ag) - xlogx(int64_t(c) + ag);
                             }
-                        }
+                        });
                         nu = static_cast<int>(std::max<int64_t>(1, nu_act));
                     }
                     double g2 = 2.0 * (s - (comp_xlogx(double(nu)) + comp_xlogx(double(M_sim)) - comp_xlogx(double(nu + M_sim))));
@@ -1872,21 +2013,16 @@ static inline QuantResult run_native_quantification(
     } else if (acc.cb_counts.size() >= 2) {
         // Whitelist-free shared-(gene, UMI) edit-1 deconvolution using 2-bit packed uint64_t probing!
         std::vector<std::pair<uint64_t, uint64_t>> cb_list(acc.cb_counts.begin(), acc.cb_counts.end());
-        std::sort(cb_list.begin(), cb_list.end(), [&](const auto& a, const auto& b) {
-            if (a.second != b.second) return a.second > b.second;
-            return packed_dna_str(a.first, acc.cb_fallback_pool) < packed_dna_str(b.first, acc.cb_fallback_pool);
-        });
 
         // Build compact parent set (cb_counts >= 10 reads)
-        std::unordered_map<uint64_t, uint64_t> parent_u64; // parent cb_pk -> read count
-        parent_u64.reserve(cb_list.size() / 4 + 64);
+        U64Map parent_u64;                                 // parent cb_pk -> read count
         std::unordered_map<std::string, uint64_t> parent_str;
         // Optional indel deletion map ONLY when variable-length barcodes exist!
         std::unordered_map<uint64_t, std::vector<uint64_t>> parent_del1;
         for (const auto& [pk, cnt] : cb_list) {
-            if (cnt < 10) break;
+            if (cnt < 10) continue;
             if ((pk >> 63) == 0) {
-                parent_u64[pk] = cnt;
+                parent_u64.put(pk, cnt);
                 if (has_varlen_cb) {
                     size_t L = static_cast<size_t>((pk >> 58) & 31ULL);
                     if (L > 2) {
@@ -1898,119 +2034,114 @@ static inline QuantResult run_native_quantification(
             }
         }
 
-        if (!parent_u64.empty() || !parent_str.empty()) {
+        if (parent_u64.size() > 0 || !parent_str.empty()) {
             // Find which children actually have >= 1 candidate parent (usually a small subset!)
             // and which parents actually need their (g_eq, umi) set collected for LBF scoring!
-            std::unordered_map<uint64_t, std::vector<uint64_t>> child_cands;
-            for (const auto& [pk, n_c] : cb_list) {
-                std::vector<uint64_t> cands;
-                if ((pk >> 63) == 0) {
-                    size_t L = static_cast<size_t>((pk >> 58) & 31ULL);
-                    for_each_sub1_u64(pk, [&](uint64_t nb) {
-                        auto it = parent_u64.find(nb);
-                        if (it != parent_u64.end() && it->second > n_c) cands.push_back(nb);
-                    });
-                    if (has_varlen_cb) {
-                        // Child is 1 base shorter than parent (deletion in child)
-                        auto itd = parent_del1.find(pk);
-                        if (itd != parent_del1.end()) {
-                            for (uint64_t ppk : itd->second) if (parent_u64[ppk] > n_c) cands.push_back(ppk);
+            struct Child { uint64_t pk, n; std::vector<uint64_t> cands, mols; };
+            std::vector<Child> children;
+            {
+                const int n_thr = std::max(1, nt);
+                std::vector<std::vector<Child>> found(static_cast<size_t>(n_thr));
+                #pragma omp parallel for num_threads(n_thr) schedule(static)
+                for (size_t ci = 0; ci < cb_list.size(); ++ci) {
+                    const auto [pk, n_c] = cb_list[ci];
+                    std::vector<uint64_t> cands;
+                    auto consider = [&, n_c = n_c](uint64_t nb) { const uint64_t* np = parent_u64.find(nb); if (np && *np > n_c) cands.push_back(nb); };
+                    if ((pk >> 63) == 0) {
+                        size_t L = static_cast<size_t>((pk >> 58) & 31ULL);
+                        for_each_sub1_u64(pk, consider);
+                        if (has_varlen_cb) {
+                            // Child is 1 base shorter than parent (deletion in child)
+                            auto itd = parent_del1.find(pk);
+                            if (itd != parent_del1.end()) for (uint64_t ppk : itd->second) consider(ppk);
+                            // Child is 1 base longer than parent (insertion in child)
+                            if (L > 2) for (size_t i = 0; i < L; ++i) consider(del1_u64(pk, i, L));
                         }
-                        // Child is 1 base longer than parent (insertion in child)
-                        if (L > 2) {
-                            for (size_t i = 0; i < L; ++i) {
-                                uint64_t dp = del1_u64(pk, i, L);
-                                auto it = parent_u64.find(dp);
-                                if (it != parent_u64.end() && it->second > n_c) cands.push_back(dp);
+                    } else {
+                        const std::string& s = acc.cb_fallback_pool[static_cast<size_t>(pk & 0x7FFFFFFFFFFFFFFFULL)];
+                        static constexpr char ACGT[4] = {'A', 'C', 'G', 'T'};
+                        std::string tmp = s;
+                        for (size_t i = 0; i < s.size(); ++i) {
+                            char orig = s[i];
+                            for (char b : ACGT) {
+                                if (b == orig) continue;
+                                tmp[i] = b;
+                                uint64_t npk = 0;
+                                if (pack_dna_inline(tmp, npk)) consider(npk);
+                                else {
+                                    auto it = parent_str.find(tmp);
+                                    if (it != parent_str.end() && acc.cb_counts.at(it->second) > n_c) cands.push_back(it->second);
+                                }
                             }
+                            tmp[i] = orig;
                         }
                     }
-                } else {
-                    const std::string& s = acc.cb_fallback_pool[static_cast<size_t>(pk & 0x7FFFFFFFFFFFFFFFULL)];
-                    static constexpr char ACGT[4] = {'A', 'C', 'G', 'T'};
-                    std::string tmp = s;
-                    for (size_t i = 0; i < s.size(); ++i) {
-                        char orig = s[i];
-                        for (char b : ACGT) {
-                            if (b == orig) continue;
-                            tmp[i] = b;
-                            uint64_t npk = 0;
-                            if (pack_dna_inline(tmp, npk)) {
-                                auto it = parent_u64.find(npk);
-                                if (it != parent_u64.end() && it->second > n_c) cands.push_back(npk);
-                            } else {
-                                auto it = parent_str.find(tmp);
-                                if (it != parent_str.end() && acc.cb_counts[it->second] > n_c) cands.push_back(it->second);
-                            }
-                        }
-                        tmp[i] = orig;
+                    if (!cands.empty()) {
+                        std::sort(cands.begin(), cands.end());
+                        cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
+                        found[static_cast<size_t>(omp_get_thread_num())].push_back({pk, n_c, std::move(cands), {}});
                     }
                 }
-                if (!cands.empty()) {
-                    std::sort(cands.begin(), cands.end());
-                    cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
-                    if (has_umi) {
-                            }
-                    child_cands.emplace(pk, std::move(cands));
-                }
+                for (auto& f : found) for (auto& c : f) children.push_back(std::move(c));
             }
 
             // Collect exact content-hashed (gene_eq_hash, umi_hash) molecules for error-child barcodes first
             // (tiny set), then retain only matching hashes for candidate parents in one streaming pass:
             // 100% exact shared-molecule recall, 100% order- and thread-invariant, and strictly bounded RAM!
-            std::vector<uint64_t> gene_eq_hash(acc.gene_eq_pool.size(), 0);
-            for (size_t gi = 0; gi < acc.gene_eq_pool.size(); ++gi) {
-                gene_eq_hash[gi] = static_cast<uint64_t>(VecU32Hash{}(acc.gene_eq_pool[gi]));
-            }
-            std::unordered_map<uint64_t, std::vector<uint64_t>> child_mols;
-            std::unordered_map<uint64_t, std::vector<uint64_t>> parent_mols;
+            // A barcode lives in one shard, so the shards are read side by side without sharing anything.
+            std::vector<std::vector<uint64_t>> parent_mols;
+            U64Map parent_id;                              // candidate parent cb_pk -> index into parent_mols
             uint64_t n_genes_obs = 1;
-            if (has_umi && !child_cands.empty()) {
-                std::unordered_set<uint64_t> parent_cbs;
-                parent_cbs.reserve(child_cands.size() * 2);
-                for (const auto& [cpk, cands] : child_cands)
-                    for (uint64_t ppk : cands) parent_cbs.insert(ppk);
-
-                child_mols.reserve(child_cands.size() * 2);
-                std::unordered_set<uint64_t> child_mol_set;
-                std::unordered_set<uint32_t> obs_genes;
-                std::vector<PackedRec> sbuf;
-
-                for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
-                    acc.read_raw_shard(sh, sbuf);
-                    for (const auto& rec : sbuf) {
-                        if (obs_genes.size() < 200000) obs_genes.insert(rec.g_eq_id);
-                        if (child_cands.count(rec.cb_pk)) {
-                            uint64_t u_h = ((rec.umi_pk >> 63) == 0)
-                                ? q_mix64(rec.umi_pk)
-                                : q_fnv1a(acc.umi_fallback_pool[static_cast<size_t>(rec.umi_pk & 0x7FFFFFFFFFFFFFFFULL)]);
-                            uint64_t mh = q_mix64(gene_eq_hash[rec.g_eq_id] ^ u_h);
-                            child_mols[rec.cb_pk].push_back(mh);
-                            child_mol_set.insert(mh);
-                        }
-                    }
+            if (has_umi && !children.empty()) {
+                std::vector<uint64_t> gene_eq_hash(acc.gene_eq_pool.size(), 0);
+                #pragma omp parallel for num_threads(std::max(1, nt)) schedule(static)
+                for (size_t gi = 0; gi < acc.gene_eq_pool.size(); ++gi) {
+                    gene_eq_hash[gi] = static_cast<uint64_t>(VecU32Hash{}(acc.gene_eq_pool[gi]));
                 }
-                n_genes_obs = std::max<uint64_t>(100ULL, obs_genes.size());
-                for (auto& [k_cb, mv] : child_mols) {
-                    std::sort(mv.begin(), mv.end());
-                    mv.erase(std::unique(mv.begin(), mv.end()), mv.end());
+                auto mol_hash = [&](const PackedRec& rec) -> uint64_t {
+                    const uint64_t u_h = ((rec.umi_pk >> 63) == 0)
+                        ? q_mix64(rec.umi_pk)
+                        : q_fnv1a(acc.umi_fallback_pool[static_cast<size_t>(rec.umi_pk & 0x7FFFFFFFFFFFFFFFULL)]);
+                    return q_mix64(gene_eq_hash[rec.g_eq_id] ^ u_h);
+                };
+                U64Map child_id;                           // child cb_pk -> index into children
+                for (size_t i = 0; i < children.size(); ++i) {
+                    child_id.put(children[i].pk, i);
+                    for (uint64_t ppk : children[i].cands) if (!parent_id.find(ppk)) parent_id.put(ppk, parent_id.size());
+                }
+                parent_mols.resize(parent_id.size());
+
+                std::vector<uint8_t> gene_eq_seen(acc.gene_eq_pool.size(), 0);
+                acc.for_each_raw_shard(nt, [&](uint32_t, const PackedRec* p, size_t n) {
+                    for (const PackedRec* e = p + n; p != e; ++p) {
+                        const PackedRec& rec = *p;
+                        __atomic_store_n(&gene_eq_seen[rec.g_eq_id], uint8_t(1), __ATOMIC_RELAXED);
+                        if (const uint64_t* ci = child_id.find(rec.cb_pk)) children[static_cast<size_t>(*ci)].mols.push_back(mol_hash(rec));
+                    }
+                });
+                uint64_t n_seen = 0;
+                for (uint8_t v : gene_eq_seen) n_seen += v;
+                n_genes_obs = std::max<uint64_t>(100ULL, std::min<uint64_t>(200000ULL, n_seen));
+                U64Map child_mol_set;
+                for (auto& ch : children) {
+                    std::sort(ch.mols.begin(), ch.mols.end());
+                    ch.mols.erase(std::unique(ch.mols.begin(), ch.mols.end()), ch.mols.end());
+                    for (uint64_t mh : ch.mols) child_mol_set.put(mh, 1);
                 }
 
-                if (!child_mol_set.empty()) {
-                    parent_mols.reserve(parent_cbs.size() * 2);
-                    for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
-                        acc.read_raw_shard(sh, sbuf);
-                        for (const auto& rec : sbuf) {
-                            if (parent_cbs.count(rec.cb_pk)) {
-                                uint64_t u_h = ((rec.umi_pk >> 63) == 0)
-                                    ? q_mix64(rec.umi_pk)
-                                    : q_fnv1a(acc.umi_fallback_pool[static_cast<size_t>(rec.umi_pk & 0x7FFFFFFFFFFFFFFFULL)]);
-                                uint64_t mh = q_mix64(gene_eq_hash[rec.g_eq_id] ^ u_h);
-                                if (child_mol_set.count(mh)) parent_mols[rec.cb_pk].push_back(mh);
-                            }
+                if (child_mol_set.size() > 0) {
+                    acc.for_each_raw_shard(nt, [&](uint32_t, const PackedRec* p, size_t n) {
+                        for (const PackedRec* e = p + n; p != e; ++p) {
+                            const PackedRec& rec = *p;
+                            const uint64_t* pi = parent_id.find(rec.cb_pk);
+                            if (!pi) continue;
+                            const uint64_t mh = mol_hash(rec);
+                            if (child_mol_set.find(mh)) parent_mols[static_cast<size_t>(*pi)].push_back(mh);
                         }
-                    }
-                    for (auto& [k_cb, mv] : parent_mols) {
+                    });
+                    #pragma omp parallel for num_threads(std::max(1, nt)) schedule(dynamic, 64)
+                    for (size_t i = 0; i < parent_mols.size(); ++i) {
+                        auto& mv = parent_mols[i];
                         std::sort(mv.begin(), mv.end());
                         mv.erase(std::unique(mv.begin(), mv.end()), mv.end());
                     }
@@ -2020,9 +2151,10 @@ static inline QuantResult run_native_quantification(
             const double p_rand_scale = 1.0 / (double(n_genes_obs) * m_space);
 
             std::unordered_map<uint64_t, uint64_t> direct_parent;
-            direct_parent.reserve(child_cands.size() * 2);
-            for (const auto& [pk, cands] : child_cands) {
-                uint64_t n_c = acc.cb_counts[pk];
+            direct_parent.reserve(children.size() * 2);
+            for (const Child& child : children) {
+                const uint64_t pk = child.pk, n_c = child.n;
+                const auto& cands = child.cands;
                 if (!has_umi) {
                     if (n_c == 1) {
                         uint64_t best_n = 0, best_p = pk;
@@ -2036,16 +2168,14 @@ static inline QuantResult run_native_quantification(
                     }
                     continue;
                 }
-                auto it_cm = child_mols.find(pk);
-                if (it_cm == child_mols.end() || it_cm->second.empty()) continue;
-                const auto& cm = it_cm->second;
+                const auto& cm = child.mols;
+                if (cm.empty()) continue;
                 uint64_t best_p = pk;
                 double best_lbf = 0.0;
                 for (uint64_t ppk : cands) {
                     size_t ov = 0;
-                    auto it_pm = parent_mols.find(ppk);
-                    if (it_pm != parent_mols.end()) {
-                        const auto& pm = it_pm->second;
+                    if (const uint64_t* pi = parent_id.find(ppk)) {
+                        const auto& pm = parent_mols[static_cast<size_t>(*pi)];
                         size_t ia = 0, ib = 0;
                         while (ia < cm.size() && ib < pm.size()) {
                             if (cm[ia] == pm[ib]) { ov++; ia++; ib++; }
@@ -2081,16 +2211,6 @@ static inline QuantResult run_native_quantification(
     }
     qr.n_bc_merged = n_bc_merged;
 
-    // 3. Repartition records by CORRECTED barcode shard (if spilled -> 32 clean corrected spill shards; if in-memory -> 32 in-memory vectors!)
-    std::vector<PackedRec> corr_mem[MolAccumulator::N_SHARDS];
-    std::string corr_paths[MolAccumulator::N_SHARDS];
-    uint64_t corr_disk_recs[MolAccumulator::N_SHARDS] = {0};
-    auto cleanup_corr = [&]() {
-        for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
-            if (!corr_paths[sh].empty()) { std::remove(corr_paths[sh].c_str()); corr_paths[sh].clear(); }
-        }
-    };
-
     constexpr size_t CAV_MAX_C = 128;
     const size_t umi_mode_len = has_umi
         ? std::min<size_t>(20, std::max<size_t>(1, static_cast<size_t>(std::llround(double(acc.umi_len_sum) / double(acc.umi_n_obs)))))
@@ -2105,63 +2225,92 @@ static inline QuantResult run_native_quantification(
     const int n_th_slots = std::max(1, (nt > 0) ? nt : omp_get_max_threads());
     std::vector<ThreadUmiStats> tls_ustats(static_cast<size_t>(n_th_slots));
 
-    try {
-        if (!acc.spilled) {
-            for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
-                for (auto& rec : acc.shard_bufs[sh]) {
-                    auto it = cb_remap.find(rec.cb_pk);
-                    if (it != cb_remap.end()) rec.cb_pk = it->second;
-                    uint32_t dsh = acc.shard_for(rec.cb_pk);
-                    corr_mem[dsh].push_back(rec);
+    {
+        // 3. A corrected barcode may belong to another shard. Pick up those records first (few), so that every shard can be
+        //    completed on its own below: its records then arrive in the order (source shard, position in it).
+        constexpr uint32_t NS = MolAccumulator::N_SHARDS;
+        U64Map remap;
+        for (const auto& [pk, to] : cb_remap) remap.put(pk, to);
+        std::unordered_map<uint64_t, uint64_t>().swap(cb_remap);
+        std::vector<std::vector<PackedRec>> moved(size_t(NS) * NS);   // [destination * NS + source]
+        if (remap.size() > 0) {
+            acc.for_each_raw_shard(nt, [&](uint32_t sh, const PackedRec* p, size_t n) {
+                for (const PackedRec* e = p + n; p != e; ++p) {
+                    const uint64_t* to = remap.find(p->cb_pk);
+                    if (!to) continue;
+                    const uint32_t dsh = acc.shard_for(*to);
+                    if (dsh == sh) continue;
+                    auto& dst = moved[size_t(dsh) * NS + sh];
+                    dst.push_back(*p);
+                    dst.back().cb_pk = *to;
                 }
-                std::vector<PackedRec>().swap(acc.shard_bufs[sh]);
-            }
-        } else {
-            struct CorrFileGuard {
-                FILE* fps[MolAccumulator::N_SHARDS] = {nullptr};
-                ~CorrFileGuard() {
-                    for (uint32_t i = 0; i < MolAccumulator::N_SHARDS; ++i)
-                        if (fps[i]) { std::fclose(fps[i]); fps[i] = nullptr; }
-                }
-            } cg;
-            std::vector<PackedRec> cbufs[MolAccumulator::N_SHARDS];
-            for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
-                corr_paths[sh] = acc.spill_prefix + "_c" + std::to_string(sh) + ".bin";
-                cg.fps[sh] = std::fopen(corr_paths[sh].c_str(), "wb");
-                if (!cg.fps[sh]) throw std::runtime_error("Cannot open corrected spill shard: " + corr_paths[sh]);
-                cbufs[sh].reserve(4096);
-            }
-            std::vector<PackedRec> sbuf;
-            for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
-                acc.read_raw_shard(sh, sbuf);
-                if (!acc.shard_paths[sh].empty()) { std::remove(acc.shard_paths[sh].c_str()); acc.shard_paths[sh].clear(); }
-                for (auto& rec : sbuf) {
-                    auto it = cb_remap.find(rec.cb_pk);
-                    if (it != cb_remap.end()) rec.cb_pk = it->second;
-                    uint32_t dsh = acc.shard_for(rec.cb_pk);
-                    cbufs[dsh].push_back(rec);
-                    if (cbufs[dsh].size() >= 4096) {
-                        if (std::fwrite(cbufs[dsh].data(), sizeof(PackedRec), cbufs[dsh].size(), cg.fps[dsh]) != cbufs[dsh].size())
-                            throw std::runtime_error("Disk write error writing corrected spill shard");
-                        corr_disk_recs[dsh] += cbufs[dsh].size();
-                        cbufs[dsh].clear();
-                    }
-                }
-            }
-            for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
-                if (!cbufs[sh].empty()) {
-                    if (std::fwrite(cbufs[sh].data(), sizeof(PackedRec), cbufs[sh].size(), cg.fps[sh]) != cbufs[sh].size())
-                        throw std::runtime_error("Disk write error flushing corrected spill shard");
-                    corr_disk_recs[sh] += cbufs[sh].size();
-                    cbufs[sh].clear();
-                }
-                FILE* fp_c = cg.fps[sh]; cg.fps[sh] = nullptr;
-                if (std::fclose(fp_c) != 0) throw std::runtime_error("Failed closing corrected spill shard");
-            }
+            });
         }
         // Free global maps before bucket-by-bucket quantification to keep RAM minimal!
-        cb_remap.clear();
-        acc.cb_counts.clear();
+        std::unordered_map<uint64_t, uint64_t>().swap(acc.cb_counts);
+
+        // One shard, ready to be quantified: its records, and for every barcode (sorted by name) the records it owns.
+        struct ShardCells {
+            std::vector<PackedRec> recs;
+            std::vector<std::pair<std::string, uint32_t>> names;       // barcode, group
+            std::vector<size_t> start, idx;                            // group g owns idx[start[g] .. start[g + 1])
+            std::exception_ptr err = nullptr;
+        };
+        auto load_shard = [&](uint32_t d, ShardCells& sc) {
+            sc.recs.clear(); sc.names.clear(); sc.start.clear(); sc.idx.clear(); sc.err = nullptr;
+            try {
+                std::vector<PackedRec> own;
+                if (acc.spilled) {
+                    acc.read_raw_shard(d, own);
+                    if (!acc.shard_paths[d].empty()) { std::remove(acc.shard_paths[d].c_str()); acc.shard_paths[d].clear(); }
+                } else own.swap(acc.shard_bufs[d]);
+                size_t w = 0;
+                if (remap.size() > 0) {
+                    for (size_t i = 0; i < own.size(); ++i) {
+                        PackedRec rec = own[i];
+                        if (const uint64_t* to = remap.find(rec.cb_pk)) {
+                            if (acc.shard_for(*to) != d) continue;
+                            rec.cb_pk = *to;
+                        }
+                        own[w++] = rec;
+                    }
+                    own.resize(w);
+                }
+                size_t n_in = 0;
+                for (uint32_t s = 0; s < NS; ++s) n_in += moved[size_t(d) * NS + s].size();
+                if (n_in == 0) sc.recs.swap(own);
+                else {
+                    sc.recs.reserve(own.size() + n_in);
+                    for (uint32_t s = 0; s < NS; ++s) {
+                        auto& part = (s == d) ? own : moved[size_t(d) * NS + s];
+                        sc.recs.insert(sc.recs.end(), part.begin(), part.end());
+                        std::vector<PackedRec>().swap(part);
+                    }
+                }
+                U64Map group;
+                std::vector<uint32_t> of(sc.recs.size());
+                std::vector<uint64_t> key;
+                for (size_t i = 0; i < sc.recs.size(); ++i) {
+                    const uint64_t cb = sc.recs[i].cb_pk;
+                    uint32_t g;
+                    if (const uint64_t* p = group.find(cb)) g = static_cast<uint32_t>(*p);
+                    else { g = static_cast<uint32_t>(key.size()); key.push_back(cb); group.put(cb, g); sc.start.push_back(0); }
+                    of[i] = g; ++sc.start[g];
+                }
+                size_t at = 0;
+                for (size_t& v : sc.start) { const size_t c = v; v = at; at += c; }
+                sc.start.push_back(at);
+                sc.idx.resize(at);
+                std::vector<size_t> fill(sc.start.begin(), sc.start.end());
+                for (size_t i = 0; i < of.size(); ++i) sc.idx[fill[of[i]]++] = i;
+                sc.names.reserve(key.size());
+                for (uint32_t g = 0; g < key.size(); ++g) sc.names.push_back({packed_dna_str(key[g], acc.cb_fallback_pool), g});
+                std::sort(sc.names.begin(), sc.names.end(), [&](const auto& a, const auto& b) {
+                    const int c = a.first.compare(b.first);
+                    return (c != 0) ? (c < 0) : (key[a.second] < key[b.second]);
+                });
+            } catch (...) { sc.err = std::current_exception(); }
+        };
 
         // 4. Bucket-by-Bucket Parallel Per-Cell UMI Dedup + SQUAREM EM + Direct CSR Assembly!
         //    Only 1/32nd of cells reside in RAM at any instant!
@@ -2178,38 +2327,18 @@ static inline QuantResult run_native_quantification(
             std::vector<std::pair<uint32_t, float>> tot, spl, uns, amb, iso;
         };
 
-        std::vector<PackedRec> b_recs;
-        for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
-            if (!acc.spilled) {
-                b_recs.swap(corr_mem[sh]);
-            } else {
-                b_recs.clear();
-                if (corr_disk_recs[sh] > 0) {
-                    FILE* f = std::fopen(corr_paths[sh].c_str(), "rb");
-                    if (!f) throw std::runtime_error("Cannot open corrected spill shard for read: " + corr_paths[sh]);
-                    std::fseek(f, 0, SEEK_END);
-                    long sz = std::ftell(f);
-                    std::fseek(f, 0, SEEK_SET);
-                    size_t n = (sz > 0) ? (static_cast<size_t>(sz) / sizeof(PackedRec)) : 0;
-                    b_recs.resize(n);
-                    if (n && std::fread(b_recs.data(), sizeof(PackedRec), n, f) != n) {
-                        std::fclose(f);
-                        throw std::runtime_error("Truncated corrected spill shard read");
-                    }
-                    std::fclose(f);
-                }
-                if (!corr_paths[sh].empty()) { std::remove(corr_paths[sh].c_str()); corr_paths[sh].clear(); }
+        // The next shard is loaded while the cells of the current one are being quantified.
+        ShardCells cur_sh, next_sh;
+        load_shard(0, cur_sh);
+        for (uint32_t sh = 0; sh < NS; ++sh) {
+            struct Joiner { std::thread th; ~Joiner() { if (th.joinable()) th.join(); } } loader;
+            if (sh + 1 < NS) {
+                if (nt >= 2) loader.th = std::thread([&load_shard, &next_sh, sh]() { load_shard(sh + 1, next_sh); });
+                else load_shard(sh + 1, next_sh);
             }
-            if (b_recs.empty()) continue;
-
-            // Group shard records by cb_pk (using 64-bit size_t indices -> zero uint32_t wrap!)
-            std::unordered_map<uint64_t, std::vector<size_t>> by_cb;
-            for (size_t i = 0; i < b_recs.size(); ++i) by_cb[b_recs[i].cb_pk].push_back(i);
-            std::vector<std::pair<std::string, uint64_t>> shard_cbs;
-            shard_cbs.reserve(by_cb.size());
-            for (const auto& [pk, _] : by_cb) shard_cbs.push_back({packed_dna_str(pk, acc.cb_fallback_pool), pk});
-            std::sort(shard_cbs.begin(), shard_cbs.end());
-
+            if (cur_sh.err) std::rethrow_exception(cur_sh.err);
+            const std::vector<PackedRec>& b_recs = cur_sh.recs;
+            const auto& shard_cbs = cur_sh.names;
             const size_t n_sh_cells = shard_cbs.size();
             std::vector<CellOut> sh_outs(n_sh_cells);
 
@@ -2217,7 +2346,9 @@ static inline QuantResult run_native_quantification(
             for (size_t ci = 0; ci < n_sh_cells; ++ci) {
                 CellOut& co = sh_outs[ci];
                 co.name = shard_cbs[ci].first;
-                const auto& ridxs = by_cb.at(shard_cbs[ci].second);
+                struct Rows { const size_t *b, *e; const size_t* begin() const { return b; } const size_t* end() const { return e; } size_t size() const { return size_t(e - b); } };
+                const uint32_t grp = shard_cbs[ci].second;
+                const Rows ridxs{cur_sh.idx.data() + cur_sh.start[grp], cur_sh.idx.data() + cur_sh.start[grp + 1]};
                 co.n_reads = static_cast<int64_t>(ridxs.size());
                 double pep_sum = 0.0;
                 for (size_t ri : ridxs) pep_sum += b_recs[ri].pep;
@@ -2763,26 +2894,28 @@ static inline QuantResult run_native_quantification(
                 qr.obs_umis.push_back(co.tot_umis);
                 qr.obs_genes.push_back(static_cast<int64_t>(co.tot.size()));
                 qr.obs_pep.push_back(co.mean_pep);
-                for (auto& [g, v] : co.tot) { qr.X_tot.indices.push_back(int32_t(g)); qr.X_tot.data.push_back(v); }
-                qr.X_tot.indptr.push_back(int64_t(qr.X_tot.indices.size()));
-                for (auto& [g, v] : co.spl) { qr.X_spl.indices.push_back(int32_t(g)); qr.X_spl.data.push_back(v); }
-                qr.X_spl.indptr.push_back(int64_t(qr.X_spl.indices.size()));
-                for (auto& [g, v] : co.uns) { qr.X_uns.indices.push_back(int32_t(g)); qr.X_uns.data.push_back(v); }
-                qr.X_uns.indptr.push_back(int64_t(qr.X_uns.indices.size()));
-                for (auto& [g, v] : co.amb) { qr.X_amb.indices.push_back(int32_t(g)); qr.X_amb.data.push_back(v); }
-                qr.X_amb.indptr.push_back(int64_t(qr.X_amb.indices.size()));
-                if (compute_isoforms) {
-                    for (auto& [t, v] : co.iso) { qr.X_iso.indices.push_back(int32_t(t)); qr.X_iso.data.push_back(v); }
-                    qr.X_iso.indptr.push_back(int64_t(qr.X_iso.indices.size()));
-                }
             }
-            b_recs.clear();
+            auto append = [&](CSRMatrix& X, std::vector<std::pair<uint32_t, float>> CellOut::* part) {
+                const size_t row0 = X.indptr.size() - 1;
+                X.indptr.resize(row0 + 1 + n_sh_cells);
+                int64_t at = static_cast<int64_t>(X.indices.size());
+                for (size_t ci = 0; ci < n_sh_cells; ++ci) { at += static_cast<int64_t>((sh_outs[ci].*part).size()); X.indptr[row0 + 1 + ci] = at; }
+                X.indices.resize(static_cast<size_t>(at)); X.data.resize(static_cast<size_t>(at));
+                #pragma omp parallel for num_threads(nt) schedule(static)
+                for (size_t ci = 0; ci < n_sh_cells; ++ci) {
+                    size_t o = static_cast<size_t>(X.indptr[row0 + ci]);
+                    for (const auto& [g, v] : sh_outs[ci].*part) { X.indices[o] = int32_t(g); X.data[o] = v; ++o; }
+                }
+            };
+            append(qr.X_tot, &CellOut::tot);
+            append(qr.X_spl, &CellOut::spl);
+            append(qr.X_uns, &CellOut::uns);
+            append(qr.X_amb, &CellOut::amb);
+            if (compute_isoforms) append(qr.X_iso, &CellOut::iso);
+            if (loader.th.joinable()) loader.th.join();
+            std::swap(cur_sh, next_sh);
         }
-    } catch (...) {
-        cleanup_corr();
-        throw;
     }
-    cleanup_corr();
 
     const size_t n_cells = qr.obs_names.size();
     qr.X_tot.n_rows = qr.X_spl.n_rows = qr.X_uns.n_rows = qr.X_amb.n_rows = static_cast<uint32_t>(n_cells);

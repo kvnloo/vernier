@@ -608,29 +608,57 @@ def _cross_locus_agreement(
         ag = np.where(vc > 0.0, same_c / np.maximum(1.0, vc), p2)
         return ag, vc
 
+    n_rows = min(len(cb_seqs), len(cdna_seqs))
+    row_has_n = (full_mat[:n_rows] == 78).any(axis=1) if full_mat is not None else None
+
+    def _groups_sharing(cond_pos: list[int]):
+        """Reads with the same bases at cond_pos (none of them N), two or more at a time, by first appearance."""
+        if full_mat is None:
+            bk: dict[str, list[int]] = defaultdict(list)
+            for idx in range(n_rows):
+                s = cb_seqs[idx]
+                if len(s) >= L:
+                    wk = "".join(s[p] for p in cond_pos)
+                    if "N" not in wk:
+                        bk[wk].append(idx)
+            yield from (items for items in bk.values() if len(items) >= 2)
+            return
+        sub = full_mat[:n_rows, cond_pos]
+        rows = np.flatnonzero(~(sub == 78).any(axis=1))
+        if rows.size < 2:
+            return
+        width = (len(cond_pos) + 7) // 8
+        padded = np.zeros((rows.size, 8 * width), dtype=np.uint8)
+        padded[:, : len(cond_pos)] = sub[rows]
+        keys = padded.view(np.uint64)
+        order = np.lexsort(keys.T)  # stable: rows stay in read order within a group
+        ks = keys[order]
+        starts = np.flatnonzero(np.r_[True, (ks[1:] != ks[:-1]).any(axis=1)])
+        ends = np.r_[starts[1:], rows.size]
+        shared = ends - starts >= 2
+        starts, ends = starts[shared], ends[shared]
+        for g in np.argsort(order[starts], kind="stable"):
+            yield rows[order[starts[g] : ends[g]]].tolist()
+
     def _agree_given(cond_pos: list[int]) -> tuple[np.ndarray, np.ndarray, int] | None:
-        bk: dict[str, list[tuple[int, str]]] = defaultdict(list)
-        for idx, (s, c) in enumerate(zip(cb_seqs, cdna_seqs)):
-            if len(s) >= L:
-                wk = "".join(s[p] for p in cond_pos)
-                if "N" not in wk:
-                    bk[wk].append((idx, c))
         prs = []
-        for items in bk.values():
-            if len(items) < 2:
-                continue
-            pool = [it for it in items if "N" not in cb_seqs[it[0]][:L]]
+        for items in _groups_sharing(cond_pos):
+            if row_has_n is not None:
+                pool = [i for i in items if not row_has_n[i]]
+            else:
+                pool = [i for i in items if "N" not in cb_seqs[i][:L]]
             if len(pool) < 2:
                 pool = items
             chosen = [pool[0]]
-            for idx, c in pool[1:]:
-                if all(_is_diff_locus(c, c0) for _, c0 in chosen):
-                    chosen.append((idx, c))
+            for idx in pool[1:]:
+                c = cdna_seqs[idx]
+                if all(_is_diff_locus(c, cdna_seqs[c0]) for c0 in chosen):
+                    chosen.append(idx)
                     if len(chosen) >= 6:
                         break
             for a in range(len(chosen)):
                 for b in range(a + 1, len(chosen)):
-                    prs.append((chosen[a][0], chosen[b][0]))
+                    prs.append((chosen[a], chosen[b]))
                     if len(prs) >= 4000:
                         break
                 if len(prs) >= 4000:
@@ -899,6 +927,7 @@ def _detect_5p_umi_tag(seqs: Sequence[str]) -> tuple[str, int, str] | None:
 
 
 def _make_native_const_run_cb(paths: Sequence[Path | list[Path]]):
+    """Build a fast C++20 160k-read 2,000-read-windowed constant-run callback for FASTQ or .sra inputs."""
     import stat as _stat
     for item in paths:
         for p in (item if isinstance(item, list) else [item]):
@@ -907,7 +936,6 @@ def _make_native_const_run_cb(paths: Sequence[Path | list[Path]]):
                     return None
             except OSError:
                 return None
-    """Build a fast C++20 160k-read 2,000-read-windowed constant-run callback for FASTQ or .sra inputs."""
     from ._native_bridge import is_sra_path, min_window_const_run_native
 
     _cache: dict[int, int] = {}

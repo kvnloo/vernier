@@ -55,11 +55,11 @@ def _make_extensions() -> list[Extension]:
         return []
     if sys.platform == "darwin":
         # Portable Apple Silicon / Intel build (zero external libomp dependency)
-        compile_args = ["-O3", "-std=c++20", "-fPIC", "-Wno-unknown-pragmas"]
+        compile_args = ["-O3", "-std=c++20", "-ffp-contract=off", "-fPIC", "-Wno-unknown-pragmas"]
         link_args: list[str] = []
     else:
         # Portable Linux x86_64 / aarch64 OpenMP build (no -march=native; auditwheel bundles libgomp)
-        compile_args = ["-O3", "-std=c++20", "-fPIC", "-fopenmp"]
+        compile_args = ["-O3", "-std=c++20", "-ffp-contract=off", "-fPIC", "-fopenmp"]
         link_args = ["-fopenmp"]
     return [
         Extension(
@@ -67,6 +67,8 @@ def _make_extensions() -> list[Extension]:
             sources=["src/vernier/_native/vernier_capi.cpp"],
             depends=[
                 "src/vernier/_native/vernier_core.hpp",
+                "src/vernier/_native/vernier_fast.hpp",
+                "src/vernier/_native/vernier_gz.hpp",
                 "src/vernier/_native/vernier_quant.hpp",
                 "src/vernier/_native/vernier_sra.hpp",
                 "src/vernier/_native/vernier_shard.hpp",

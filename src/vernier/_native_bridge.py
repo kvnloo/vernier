@@ -9,6 +9,7 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Sequence
 import numpy as np
@@ -26,17 +27,11 @@ def _find_or_compile_lib() -> Path:
         )
     bundled = pkg_dir / "_native" / f"libvernier{ext}"
     src_cpp = pkg_dir / "_native" / "vernier_capi.cpp"
-    src_core = pkg_dir / "_native" / "vernier_core.hpp"
-    src_quant = pkg_dir / "_native" / "vernier_quant.hpp"
-    src_sra = pkg_dir / "_native" / "vernier_sra.hpp"
-    src_shard = pkg_dir / "_native" / "vernier_shard.hpp"
     if not src_cpp.exists():
         raise RuntimeError(f"VERNIER native library missing at {bundled} and source missing at {src_cpp}")
-    h = hashlib.sha256(
-        src_cpp.read_bytes() + src_core.read_bytes() + src_quant.read_bytes()
-        + (src_sra.read_bytes() if src_sra.exists() else b"")
-        + (src_shard.read_bytes() if src_shard.exists() else b"")
-    ).hexdigest()[:16]
+    sources = [src_cpp, *sorted((pkg_dir / "_native").glob("*.hpp"))]
+    h = hashlib.sha256(b"".join(p.read_bytes() for p in sources)).hexdigest()[:16]
+
     cache_base = Path(os.environ.get("VERNIER_CACHE_DIR", Path.home() / ".cache" / "vernier"))
     try:
         cache_base.mkdir(parents=True, exist_ok=True)
@@ -49,7 +44,7 @@ def _find_or_compile_lib() -> Path:
         return target
     cxx = os.environ.get("CXX") or ("clang++" if platform.system() == "Darwin" and not shutil.which("g++") else "g++")
     tmp_out = target.with_suffix(f".{os.getpid()}.tmp{ext}")
-    flags = ["-O3", "-std=c++20", "-shared", "-fPIC"]
+    flags = ["-O3", "-std=c++20", "-ffp-contract=off", "-shared", "-fPIC"]
     if platform.machine() in ("x86_64", "AMD64"):
         flags.append("-march=native")
     if platform.system() != "Darwin":
@@ -195,6 +190,27 @@ def _parse_json_or_raise(raw: bytes) -> dict:
     return d
 
 
+_EARLY_IMPORT_STARTED = False
+
+
+def import_output_libraries_early() -> None:
+    """Import pandas and anndata on a side thread: it takes over a second and overlaps the native mapping call, which releases the GIL."""
+    global _EARLY_IMPORT_STARTED
+    if _EARLY_IMPORT_STARTED:
+        return
+    _EARLY_IMPORT_STARTED = True
+
+    def run() -> None:
+        try:
+            import anndata  # noqa: F401
+            import scipy.sparse  # noqa: F401
+        except Exception:
+            pass  # reported when the output is built
+
+    # Non-daemon so Python shutdown waits cleanly instead of killing C-extension import mid-flight.
+    threading.Thread(target=run, name="vernier-imports", daemon=False).start()
+
+
 class NativeIndex:
     """Managed handle to a native C++20 VERNIER v0.3.0 index."""
 
@@ -312,6 +328,9 @@ class NativeIndex:
     def _extract_native_anndata(self, genes_meta, txs_meta, umi_m_eff: float, compute_isoforms: bool = False):
         import anndata as ad
         import pandas as pd
+
+        if genes_meta is None:
+            genes_meta, txs_meta = self.load_gene_and_tx_metadata()
 
         n_obs = ctypes.c_uint64()
         obs_blob = ctypes.c_char_p()

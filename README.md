@@ -4,13 +4,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.6.2** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.7.0** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
 *Explainer film (4:30, 1080p60) — recorded on v0.4.0 (prior to the 2.9–3.8× CPU speedup and unique 1-edit whitelist matching in v0.4.1–v0.4.2). Full 1080p60 master MP4 is attached to the [v0.4.2 release](https://github.com/openevidence/vernier/releases/tag/v0.4.2).*
 
-## Known limitations (0.6.2)
+## Known limitations (0.7.0)
 
 - **Compositional calling vs. depth filtering:** Without a depth knee, 0.6.0 drops 174 of 1,228 real small lymphocytes on 2M PBMC (1,054 kept + 1 new = 1,055; cosine 0.966 to soup) and reduces thinned-PBMC recall (787/476/326/8 at 60/40/20/5%; 10% varies 9–228 across draws, 91 on our seed). All barcodes stay in the unfiltered matrix with `p_cell` (`alpha / (alpha + q)`) and UMIs.
 - **Pre-filtered matrices and single-line plates:** On pre-filtered PBMC cells alone, 0.6.0 calls 781 of 1,228; on a homogeneous one-cell-line 384-well plate with zero empties (identical to constant-density Poisson), it calls 0 of 384. Use the unfiltered matrix directly on pre-filtered or single-line plates.
@@ -28,6 +28,34 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 74.2 s (32 cores) into 3.15 GB (SI) on disk, with 4.5×–8.2× lower peak RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.7.0
+
+VERNIER v0.7.0 accelerates mapping, gzip input, barcode quantification, and chemistry start-up while keeping the cell caller, index format, and zero-flag interface unchanged. It also fixes a tie-truncation bug on high-copy reads with more than 64 equally scoring genomic loci.
+
+![VERNIER v0.7.0 speed and memory benchmarks](figures/fig4_v070_fast_exact_speed_and_ram.png)
+
+- **1.44x–1.66x faster than STARsolo 2.7.11b at 8x less RAM:** On 10M gzipped pairs (16 threads, full CLI writing to disk), v0.7.0 runs 10x v3 PBMC in 30.75 s (3.79 GiB) vs STARsolo 44.23 s (31.36 GiB) and 10x v2 cell lines in 36.38 s (3.79 GiB) vs 60.22 s (29.90 GiB).
+- **2.38x–2.86x faster across all 7 open datasets:** On the same 16-core host, total mapping time across all 7 datasets drops from 1338.6 s to 517.8 s (1699.0 s to 735.5 s with nulls), suite peak RSS drops from 4.57 GiB to 3.84 GiB, and mean barcode Jaccard rises from 0.5996 to 0.6000.
+- **Exact fast-path kernels, parallel gzip, and 32-shard quantification:** Provable short-circuits (`vernier_fast.hpp`), 16-read batched seeding, a 64 MB read cache, multi-threaded single-member gzip (`vernier_gz.hpp`), 32-shard parallel quantification, vectorized chemistry grouping, and overlapped Python imports accelerate every stage.
+- **Complete tied-locus retention:** The chainer now orders all candidates past slot 64 and breaks exact ties by genome position. Flex (187,472 barcodes), 4 vs 16 threads, and v0.6.2 VER5 indexes stay identical (max diff 0.0); PBMC shifts 1 UMI on 2M pairs (1,061 to 1,059 cells) and 4 UMIs on 10M pairs (1,216 to 1,213).
+- **Zero new open constants:** All 13 open constants from v0.6.2 remain unchanged, with 0 of 17,851 simulated empty droplets called (2.3% 5-seed flip rate and 195 / 91,047 low-count ambient calls unchanged from v0.6.2).
+
+| Benchmark (16 threads, same host) | v0.6.2 | STARsolo 2.7.11b | v0.7.0 |
+|---|---:|---:|---:|
+| 10M 10x v3 PBMC CLI wall time / RAM | 76.37 s / 3.72 GiB | 44.23 s / 31.36 GiB | 30.75 s / 3.79 GiB |
+| 10M 10x v2 5-cell-line CLI wall time / RAM | 90.21 s / 3.76 GiB | 60.22 s / 29.90 GiB | 36.38 s / 3.79 GiB |
+| 7-dataset open pack total wall time (datasets / with nulls) | 1338.6 s / 1699.0 s | — | 517.8 s / 735.5 s |
+| 7-dataset open pack mean barcode Jaccard / peak RSS | 0.5996 / 4.57 GiB | — | 0.6000 / 3.84 GiB |
+| PBMC 2M in-Python wall time (3-run median) | 20.34 s | — | 9.56 s |
+| 10x Flex 5.4M-spot .sra wall time (3-run median) | 69.11 s | — | 39.92 s |
+| Feature-barcode refusal probe / detect (3-run median) | 4.90 s / 4.46 s | — | 2.76 s / 2.62 s |
+| VER5 v0.6.2 index compat (max dX / max dp) | — | — | 0.0 / 0.0 |
+| 10x Flex parity & 16t vs 4t parity (max dX / max dp) | — | — | 0.0 / 0.0 |
+
+Note on peak memory: the 64 MB read cache adds 0.03 to 0.12 GiB on individual runs (3.72 to 3.79 GiB on 10M PBMC, 4.79 to 4.86 GiB on Flex, 3.67 to 3.79 GiB on SORT-seq), while releasing mapping memory before quantification lowers the 7-dataset suite peak from 4.57 to 3.84 GiB.
+
+Note on accuracy: across the 7-dataset open pack, mean barcode Jaccard rises from 0.5996 to 0.6000 (Pancreas E15.5 shifts 0.9245 to 0.9236 from retaining tied loci).
 
 ## What's new in v0.6.2
 
@@ -290,7 +318,7 @@ Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026vernier,
   author  = {Tarashansky, Alexander},
   title   = {VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier},
-  version = {0.6.2},
+  version = {0.7.0},
   year    = {2026},
   url     = {https://github.com/openevidence/vernier}
 }

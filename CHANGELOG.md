@@ -2,6 +2,23 @@
 
 All notable changes to VERNIER. Historical v0.4.x–v0.5.1 numbers come from [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.5.2+ deltas come from the release verification tables and release notes.
 
+## v0.7.0 (2026-12-23)
+
+### Fixed
+- **Complete tied-locus retention for high-copy reads (`vernier_core.hpp`):** Ordered the candidate locus list before checking for ties extending past slot 64 and added deterministic genome-position tie-breaking so equally scoring loci on late-sorting chromosomes are never dropped.
+- **Complete RNA `U`/`u` -> `T` canonicalization (`vernier_gz.hpp`, `vernier_capi.cpp`, building on PR #12 by `@kvnloo`):** Extended `U`/`u` -> `T` canonicalization to the parallel gzip block reader and `load_whitelist_file` (covering `<= 28 bp` 1-N rescue and `> 28 bp` string whitelists).
+- **Hardened v0.6.2 regression tests:** Added a tied-fractional sorted-index column-shuffle test and an empty-stream (`raw_n == 0 -> -1`) scanner guard test; moved `_make_native_const_run_cb` docstring to function start.
+
+### Faster
+- **Provable fast-path mapping (`vernier_fast.hpp`, `vernier_core.hpp`):** Added exact fast-path proofs for dynamic programming, local exon search, and null-gate code lengths (falling back to the reference kernels whenever a proof does not apply), skipped loci that provably cannot affect a read's result, batched seeding in groups of 16, and added a 64 MB repeated-read cache.
+- **Parallel single-member gzip decompression (`vernier_gz.hpp`):** Decompresses regular gzip files (including single-member archives) across multiple threads with block-based FASTQ parsing, while preserving exact error handling on truncated streams.
+- **32-shard parallel quantification and start-up (`vernier_quant.hpp`, `chemistry.py`, `_native_bridge.py`, `pipeline.py`):** Parallelized barcode correction, regrouping, and matrix assembly across 32 shards; precomputed Monte Carlo draw constants once (identical draws verified by `check_draws.cpp`); vectorized chemistry cross-locus grouping; and overlapped pandas/anndata imports with native mapping.
+- **Verified same-host 16-core speedups:**
+  - Full CLI (output written to disk): 10M 10x v3 PBMC 76.37 s to 30.75 s (2.48x vs v0.6.2, 1.44x faster than STARsolo 2.7.11b at 44.23 s; 3.79 vs 31.36 GiB RAM); 10M 10x v2 5-cell-line 90.21 s to 36.38 s (2.48x vs v0.6.2, 1.66x faster than STARsolo at 60.22 s; 3.79 vs 29.90 GiB RAM).
+  - Open 7-dataset pack: 2.38x–2.86x faster on every dataset (1338.6 s to 517.8 s; 1699.0 s to 735.5 s with nulls), suite peak RSS 4.57 to 3.84 GiB, mean barcode Jaccard 0.5996 to 0.6000.
+  - Everyday runs (in-Python, 3-run median): PBMC 2M 20.34 s to 9.56 s (2.13x), 10x Flex .sra 69.11 s to 39.92 s (1.73x, identical counts and calls), feature-barcode refusal 4.90 / 4.46 s to 2.76 / 2.62 s (1.70x–1.78x).
+  - Native verification: added `tests/native/fuzz_kernels.cpp`, `tests/native/fuzz_gzip.cpp`, `tests/native/check_draws.cpp`, `tests/test_fast_kernels.py`, and `tests/test_tied_loci.py`; 13 open constants unchanged from v0.6.2.
+
 ## v0.6.2 (2026-12-22)
 
 ### Summary

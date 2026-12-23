@@ -444,3 +444,45 @@ def test_v062_leading_330k_all_n_prefix_feature_barcode_still_refused(tmp_path: 
         fh.writelines(fb_recs)
     cr = min_window_const_run_native([fq], sra_stream_idx=0, max_reads=160000, block_reads=2000)
     assert cr >= 20, f"330k all-N prefix caused scanner to miss fixed handle: cr={cr}"
+
+
+def test_v062_sorted_index_col_shuffle_with_tied_fractional_totals():
+    """Tied fractional row totals with differing gene orderings must yield exact 0.0 max diff
+    across sorted-index column shuffles (guards fixed-point int64_t row sums)."""
+    rn = np.random.default_rng(20260631)
+    G = 400
+    p = np.arange(1, G + 1, dtype=float) ** -1.1
+    p /= p.sum()
+    q = p.copy()
+    q[40:100] *= 15
+    q /= q.sum()
+    leak = np.array([1 / 3, 1 / 7, 1 / 11, 1e-5 / 3, 1e-8 / 7, 1e-9 / 3, 1e-10 / 7])
+    r_idx, c_idx, w_val = [], [], []
+    for i in range(1320):
+        ug, uc = np.unique(
+            rn.choice(G, size=int(rn.poisson(300 if i < 120 else 12)) + 2, p=q if i < 120 else p),
+            return_counts=True,
+        )
+        lg = rn.choice(np.setdiff1d(np.arange(G), ug), size=len(leak), replace=False)
+        r_idx += [i] * (len(ug) + len(lg))
+        c_idx += ug.tolist() + lg.tolist()
+        w_val += uc.tolist() + leak.tolist()
+    X = sp.csr_matrix((np.array(w_val, np.float32), (r_idx, c_idx)), shape=(1320, G))
+    X.sort_indices()
+    obs = [f"BC{k:06d}" for k in range(1320)]
+    p0 = call_cells_dm_gtest_native(X, fdr_alpha=0.01, n_mc=512, mc_seed=42, n_threads=4, obs_names=obs)
+    for s in range(5):
+        Y = X[:, np.random.default_rng(100 + s).permutation(G)].tocsr()
+        Y.sort_indices()
+        py = call_cells_dm_gtest_native(Y, fdr_alpha=0.01, n_mc=512, mc_seed=42, n_threads=4, obs_names=obs)
+        assert float(np.abs(py - p0).max()) == 0.0
+
+
+def test_v062_empty_stream_returns_minus_one_never_zero_rna(tmp_path: Path):
+    """An empty FASTQ stream (raw_n == 0) must return -1 from vernier_min_window_const_run so an
+    exhausted pipe can never masquerade as diverse RNA (const_run == 0)."""
+    from vernier._native_bridge import min_window_const_run_native
+
+    empty_fq = tmp_path / "empty.fq"
+    empty_fq.write_text("")
+    assert min_window_const_run_native([empty_fq], sra_stream_idx=0, max_reads=160000, block_reads=2000) == -1

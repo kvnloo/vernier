@@ -1,0 +1,2 @@
+include CITATION.cff CHANGELOG.md
+recursive-include tests/native *.cpp

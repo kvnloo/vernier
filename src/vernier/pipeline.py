@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Sequence
 
 import json
-from ._native_bridge import NativeIndex, is_sra_path, probe_fastqs_native
+from ._native_bridge import NativeIndex, import_output_libraries_early, is_sra_path, probe_fastqs_native
 from .chemistry import ChemistrySpec, UnresolvedChemistryError, _make_native_const_run_cb, infer_chemistry, infer_chemistry_from_streams
 from .seqspec_io import export_seqspec, load_seqspec
 
@@ -218,7 +218,8 @@ class Vernier:
         if export_seqspec_path is not None:
             exp_fqs = [sra_path] if is_sra else ([r1_list[0], r2_list[0]] if is_paired else [fq_list[0]])
             export_seqspec(chem, exp_fqs, export_seqspec_path)
-        genes_meta, txs_meta = self.index.load_gene_and_tx_metadata()
+        import_output_libraries_early()
+        genes_meta, txs_meta = None, None  # read from the index once mapping is done
 
         canonical_layout = json.dumps({
             "mode": chem.mode,

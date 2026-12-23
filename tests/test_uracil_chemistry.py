@@ -88,3 +88,67 @@ def test_saved_layout_with_uracil_anchor_still_maps(tmp_path: Path, ref):
         saved = tmp_path / f"rna_{name}.json"
         saved.write_text(json.dumps({**layout, "anchor_seq": anc}))
         np.testing.assert_array_equal(v.map_and_quantify(fq, layout_from=saved).X.toarray(), want)
+
+
+def test_uracil_whitelist_1n_and_long_30bp_barcode_and_parallel_gzip_parity(tmp_path: Path):
+    """Canonical U/u -> T works across load_whitelist_file (both <=28 bp 1-N rescue and >28 bp
+    string-whitelist path) and across the parallel gzip block reader (vernier_gz.hpp)."""
+    import gzip
+    from vernier import Vernier
+    from vernier.chemistry import ChemistrySpec
+
+    g1 = (
+        "ACGTACGTTAGCTAGCTAGCGATCGATCGATAGCGCTAGCTAGCATCGATCGTAGCTAGCTA"
+        "GCTAGCGATCGATACGATCGTAGCTAGCGATCGATGCTAGCTAGCATCGATCGATCGATAGC"
+        "TGATCGATCGATAGCTAGCGATCGATCGTAGCTAGCATCGATCGTAGCTAGCGATCGATCGA"
+    )
+    fa = tmp_path / "g.fa"
+    gtf = tmp_path / "g.gtf"
+    fa.write_text(f">chr1\n{g1}\n")
+    gtf.write_text(
+        'chr1\ttest\tgene\t1\t180\t.\t+\t.\tgene_id "G1"; gene_name "G1";\n'
+        'chr1\ttest\ttranscript\t1\t180\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n'
+        'chr1\ttest\texon\t1\t180\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n'
+    )
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    cdna_t = g1[10:100]
+    cdna_u = cdna_t.replace("T", "U")
+    cdna_ul = cdna_u.lower()
+
+    # (a) 16-bp 1-N barcode rescue against T-spelled AND U-spelled whitelists + parallel gzip parity
+    cb16_t = "ACGTACGTACGTACGT"
+    cb16_u = cb16_t.replace("T", "U")
+    cb16_1n_u = "ACGNACGUACGUACGU"  # 1-N + U spelling
+    umis_t = ["AAAAAAAAAAAA", "CCCCCCCCCCCC", "GGGGGGGGGGGG", "TTTTTTTTTTTT"]
+    r1_t_gz, r2_t_gz = tmp_path / "t16_R1.fastq.gz", tmp_path / "t16_R2.fastq.gz"
+    r1_u_gz, r2_u_gz = tmp_path / "u16_R1.fastq.gz", tmp_path / "u16_R2.fastq.gz"
+    with gzip.open(r1_t_gz, "wt") as f1t, gzip.open(r2_t_gz, "wt") as f2t,          gzip.open(r1_u_gz, "wt") as f1u, gzip.open(r2_u_gz, "wt") as f2u:
+        for k in range(40):
+            u = umis_t[k % 4]
+            s1t = (cb16_t if k % 2 == 0 else "ACGNACGTACGTACGT") + u
+            s1u = (cb16_u if k % 2 == 0 else cb16_1n_u) + u.replace("T", "u")
+            s2u = cdna_u if k % 2 == 0 else cdna_ul
+            f1t.write(f"@r{k}\n{s1t}\n+\n{'I' * len(s1t)}\n")
+            f2t.write(f"@r{k}\n{cdna_t}\n+\n{'I' * len(cdna_t)}\n")
+            f1u.write(f"@r{k}\n{s1u}\n+\n{'I' * len(s1u)}\n")
+            f2u.write(f"@r{k}\n{s2u}\n+\n{'I' * len(s2u)}\n")
+    chem16 = ChemistrySpec(mode="standard_droplet", cb_stream=0, cdna_stream=1, cb_spans=[(0, 16)], umi_span=(16, 28))
+    ad_t = v.map_and_quantify([r1_t_gz, r2_t_gz], chemistry=chem16, whitelist={cb16_t})
+    ad_u_twl = v.map_and_quantify([r1_u_gz, r2_u_gz], chemistry=chem16, whitelist={cb16_t})
+    ad_u_uwl = v.map_and_quantify([r1_u_gz, r2_u_gz], chemistry=chem16, whitelist={cb16_u.lower()})
+    assert list(ad_t.obs_names) == [cb16_t] == list(ad_u_twl.obs_names) == list(ad_u_uwl.obs_names)
+    assert float(ad_t.X.sum()) == float(ad_u_twl.X.sum()) == float(ad_u_uwl.X.sum()) == 4.0
+
+    # (b) 30-bp (>28 bp string whitelist path!) clean barcode with U-spelled whitelist & U-spelled gzip FASTQs
+    cb30_t = "ACGTACGTACGTACGTACGTACGTACGTAC"
+    cb30_u = cb30_t.replace("T", "U")
+    r1_30, r2_30 = tmp_path / "u30_R1.fastq.gz", tmp_path / "u30_R2.fastq.gz"
+    with gzip.open(r1_30, "wt") as f1, gzip.open(r2_30, "wt") as f2:
+        for k in range(16):
+            u = umis_t[k % 4].replace("T", "U")
+            f1.write(f"@r{k}\n{cb30_u}{u}\n+\n{'I' * 42}\n")
+            f2.write(f"@r{k}\n{cdna_u}\n+\n{'I' * len(cdna_u)}\n")
+    chem30 = ChemistrySpec(mode="standard_droplet", cb_stream=0, cdna_stream=1, cb_spans=[(0, 30)], umi_span=(30, 42))
+    ad30 = v.map_and_quantify([r1_30, r2_30], chemistry=chem30, whitelist={cb30_u})
+    assert list(ad30.obs_names) == [cb30_t]
+    assert float(ad30.X.sum()) == 4.0
