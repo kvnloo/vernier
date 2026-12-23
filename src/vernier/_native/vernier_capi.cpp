@@ -45,6 +45,13 @@ static std::string json_escape(const std::string& s) {
     return o;
 }
 
+// Canonical read alphabet: uppercase, RNA 'U' spelled 'T'. IUPAC codes, '.' and '-' pass through.
+static inline char canon_read_base(char c) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if (uc >= 'a' && uc <= 'z') uc = static_cast<unsigned char>(uc - ('a' - 'A'));
+    return (uc == 'U') ? 'T' : static_cast<char>(uc);
+}
+
 // Strict FASTQ reader:
 // - Uses direct FILE* fread for plain FASTQ.
 // - Uses explicit zlib inflateInit2(16 + MAX_WBITS) for gzip so truncated/corrupt gzip members
@@ -196,11 +203,8 @@ struct GzFastqReader {
         if (!getline(seq) || !skip_line()) {
             throw std::runtime_error("Truncated FASTQ record (incomplete 4-line entry)");
         }
-        // Normalize ASCII sequence letters to uppercase (matching chemistry.py str.upper()); never modify qual.
-        for (char& c : seq) {
-            unsigned char uc = static_cast<unsigned char>(c);
-            if (uc >= 'a' && uc <= 'z') c = static_cast<char>(uc - ('a' - 'A'));
-        }
+        // Canonicalize sequence letters (matching chemistry.py _canon_seq); never modify qual.
+        for (char& c : seq) c = canon_read_base(c);
         if (need_qual) {
             if (!getline(qual)) throw std::runtime_error("Truncated FASTQ record (incomplete 4-line entry)");
         } else {
@@ -233,11 +237,8 @@ struct GzFastqReader {
             throw std::runtime_error("Malformed FASTQ record (empty sequence line)");
         }
         for (char& c : seq) {
-            unsigned char uc = static_cast<unsigned char>(c);
-            if (uc >= 'a' && uc <= 'z') {
-                uc = static_cast<unsigned char>(uc - ('a' - 'A'));
-                c = static_cast<char>(uc);
-            }
+            c = canon_read_base(c);
+            const unsigned char uc = static_cast<unsigned char>(c);
             if (!((uc >= 'A' && uc <= 'Z') || uc == '.' || uc == '-')) {
                 throw std::runtime_error("Malformed FASTQ sequence (non-nucleotide or binary byte)");
             }
