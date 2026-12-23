@@ -247,15 +247,17 @@ def _pos_entropy_and_cov(seqs: Sequence[str], max_len: int) -> tuple[np.ndarray,
     counts = np.zeros((max_len, 4), dtype=np.float64)
     seq_tot = np.zeros(max_len, dtype=np.float64)
     if seqs and all(len(s) >= max_len for s in seqs):
-        mat = np.frombuffer("".join(s[:max_len] for s in seqs).encode("ascii"), dtype=np.uint8).reshape(len(seqs), max_len)
-        for bi, code in enumerate((65, 67, 71, 84)):
-            counts[:, bi] = np.sum(mat == code, axis=0)
+        mat = np.frombuffer("".join(s[:max_len].upper() for s in seqs).encode("ascii"), dtype=np.uint8).reshape(len(seqs), max_len)
+        counts[:, 0] = np.sum(mat == 65, axis=0)
+        counts[:, 1] = np.sum(mat == 67, axis=0)
+        counts[:, 2] = np.sum(mat == 71, axis=0)
+        counts[:, 3] = np.sum((mat == 84) | (mat == 85), axis=0)
         seq_tot[:] = float(len(seqs))
         # Ambiguous IUPAC bases ('N') carry maximum-entropy uniform prior (0.25 over A/C/G/T)
         n_ambig = np.maximum(0.0, seq_tot - counts.sum(axis=1))
         counts += 0.25 * n_ambig[:, None]
     else:
-        bmap = {"A": 0, "C": 1, "G": 2, "T": 3}
+        bmap = {"A": 0, "a": 0, "C": 1, "c": 1, "G": 2, "g": 2, "T": 3, "t": 3, "U": 3, "u": 3}
         for s in seqs:
             L = min(len(s), max_len)
             for i in range(L):
@@ -885,6 +887,47 @@ def _detect_5p_umi_tag(seqs: Sequence[str]) -> tuple[str, int, str] | None:
     return tag, umi_len, spacer
 
 
+
+def _make_native_const_run_cb(paths: Sequence[Path | list[Path]]):
+    import stat as _stat
+    for item in paths:
+        for p in (item if isinstance(item, list) else [item]):
+            try:
+                if str(p) == "-" or not (Path(p).exists() and _stat.S_ISREG(Path(p).stat().st_mode)):
+                    return None
+            except OSError:
+                return None
+    """Build a fast C++20 160k-read 2,000-read-windowed constant-run callback for FASTQ or .sra inputs."""
+    from ._native_bridge import is_sra_path, min_window_const_run_native
+
+    _cache: dict[int, int] = {}
+
+    def _cb(stream_idx: int) -> int:
+        if stream_idx in _cache:
+            return _cache[stream_idx]
+        if len(paths) == 1:
+            p0 = paths[0]
+            plist = p0 if isinstance(p0, list) else [p0]
+            if len(plist) == 1 and is_sra_path(plist[0]):
+                res = min_window_const_run_native([plist[0]], sra_stream_idx=stream_idx, max_reads=160000, block_reads=2000)
+                val = res if res >= 0 else 999
+                _cache[stream_idx] = val
+                return val
+            res = min_window_const_run_native(plist, sra_stream_idx=0, max_reads=160000, block_reads=2000)
+            val = res if res >= 0 else 999
+            _cache[stream_idx] = val
+            return val
+        if 0 <= stream_idx < len(paths):
+            ps = paths[stream_idx]
+            plist = ps if isinstance(ps, list) else [ps]
+            res = min_window_const_run_native(plist, sra_stream_idx=0, max_reads=160000, block_reads=2000)
+            val = res if res >= 0 else 999
+            _cache[stream_idx] = val
+            return val
+        return 999
+
+    return _cb
+
 def infer_chemistry(
     fastq_paths: Sequence[str | Path],
     native_index=None,
@@ -934,6 +977,7 @@ def infer_chemistry(
         skipped_n_head=skipped_n_head,
         is_multi_file=is_multi_file,
         grow_paired_cb=grow_cb,
+        cdna_const_run_cb=_make_native_const_run_cb(paths),
     )
 
 
@@ -946,6 +990,7 @@ def infer_chemistry_from_streams(
     skipped_n_head: bool = False,
     is_multi_file: bool = False,
     grow_paired_cb=None,
+    cdna_const_run_cb=None,
 ) -> ChemistrySpec:
     """Auto-detect single-cell chemistry directly from pre-loaded pilot read streams (zero file re-open)."""
     if not (1 <= len(streams) <= 2):
@@ -1239,15 +1284,18 @@ def infer_chemistry_from_streams(
             return None
         H_chk, _ = _pos_entropy_and_cov(st_cb, L_check)
         _, np_init = _cross_locus_agreement(st_cb, st_cdna, L_check, H_chk, anchor_win=8, return_stats=True)
-        cr_init = _bio_min_block_constant_run(st_cdna, med_lens[cdna_idx])
-        if (np_init < 120 or cr_init >= 10) and len(st_cb) >= max_pilot_reads and grow_paired_cb is not None:
+        _cr_pre = _bio_min_block_constant_run(st_cdna, med_lens[cdna_idx])
+        _confirmed_non_rna = False
+        if _cr_pre >= 10 and cdna_const_run_cb is not None:
+            _confirmed_non_rna = (cdna_const_run_cb(cdna_idx) >= 10)
+        if (np_init < 120 or (_cr_pre >= 10 and cdna_const_run_cb is None)) and not _confirmed_non_rna and len(st_cb) >= max_pilot_reads and grow_paired_cb is not None:
             for grow_n in (64000, 160000):
                 s0_g, s1_g = grow_paired_cb(grow_n)
                 s_cb_g, s_cd_g = (s0_g, s1_g) if cb_idx == 0 else (s1_g, s0_g)
                 st_cb, st_cdna = s_cb_g, s_cd_g
                 H_chk, _ = _pos_entropy_and_cov(s_cb_g, L_check)
                 _, np_g = _cross_locus_agreement(s_cb_g, s_cd_g, L_check, H_chk, anchor_win=8, return_stats=True)
-                cr_g = _bio_min_block_constant_run(s_cd_g, med_lens[cdna_idx])
+                cr_g = 0 if cdna_const_run_cb is not None else _bio_min_block_constant_run(s_cd_g, med_lens[cdna_idx])
                 if (np_g >= 120 and cr_g < 10) or len(s_cb_g) < grow_n:
                     break
         L = L_check
@@ -1314,9 +1362,11 @@ def infer_chemistry_from_streams(
                     cb_len=cb_len_s, umi_len=umi_len_s, anchor_seq=anc, anchor_spec=a_spec, anchor_relative=True,
                     pilot_reads=len(st_cb), map_rates=map_rates,
                     cdna_median_len=int(np.median([len(s) for s in st_cdna])) if st_cdna else 0,
-                    cdna_min_block_const_run=_bio_min_block_constant_run(
-                        st_cdna, int(np.median([len(s) for s in st_cdna])) if st_cdna else 0
-                    ),
+                    cdna_min_block_const_run=(
+                        lambda _cr: (
+                            cdna_const_run_cb(cdna_idx) if (_cr >= 10 and cdna_const_run_cb is not None) else _cr
+                        )
+                    )(_bio_min_block_constant_run(st_cdna, int(np.median([len(s) for s in st_cdna])) if st_cdna else 0)),
                 )
 
         # Standard or multi-linker combinatorial (10x v2/v3/3.1/5', untrimmed 150bp R1, Drop-seq, Parse/SPLiT-seq, PIP-seq)
@@ -1434,9 +1484,11 @@ def infer_chemistry_from_streams(
             pilot_reads=len(st_cb),
             map_rates=map_rates,
             cdna_median_len=int(np.median([len(s) for s in st_cdna])) if st_cdna else 0,
-            cdna_min_block_const_run=_bio_min_block_constant_run(
-                st_cdna, int(np.median([len(s) for s in st_cdna])) if st_cdna else 0
-            ),
+            cdna_min_block_const_run=(
+                lambda _cr: (
+                    cdna_const_run_cb(cdna_idx) if (_cr >= 10 and cdna_const_run_cb is not None) else _cr
+                )
+            )(_bio_min_block_constant_run(st_cdna, int(np.median([len(s) for s in st_cdna])) if st_cdna else 0)),
         )
 
     if comb_cands:

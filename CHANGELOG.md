@@ -2,6 +2,21 @@
 
 All notable changes to VERNIER. Historical v0.4.x–v0.5.1 numbers come from [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.5.2+ deltas come from the release verification tables and release notes.
 
+## v0.6.2 (2026-12-22)
+
+### Summary
+- **13.1x–13.8x faster native non-RNA refusal (`src/vernier/_native/vernier_capi.cpp`, `src/vernier/_probe.py`, `src/vernier/chemistry.py`, `src/vernier/_native_bridge.py`):** Adds C++20 `vernier_min_window_const_run` (matching Python `_bio_min_block_constant_run` across file sizes, mixed-case bases, `+0.25` `'N'`-base scoring, `>20%`-N read filtering, and equal per-lane read quotas on multi-lane inputs) wired into both `probe` and `detect_chemistry`/`map`, dropping 10x 5' Feature Barcode refusal from 67.34 s / 59.46 s to 4.87 s / 4.52 s while preserving all v0.6.1 prefix-biased RNA rescues (open `null_coordsorted_prefix_bias` + 90%-duplicate `12k`/`40k`/`100k`/`150k` prefixes all return exit 0 in both `probe` and `detect_chemistry`, while `170k` returns exit 3).
+- **Single-mate `.sra` exit-3 guard and `--layout-from` enforcement (`src/vernier/pipeline.py`):** Single-mate `.sra` archives (`ERR13381697`) and saved exit-3 `--layout-from` probe JSONs raise `UnresolvedChemistryError` (exit code 3, `single_mate_only`, vs. exit 1 in v0.6.1) unless `--allow-unbarcoded` is explicitly passed (recovering 357,618 counts in `1 x 63,140`). Handles `"exit_code": null` safely (note: passing a saved exit-3 probe JSON for paired unbarcoded files also requires `--allow-unbarcoded`).
+- **File-wide dead interior UMI cycle recovery (`src/vernier/_native/vernier_capi.cpp`):** During the full-file pilot pass on seekable FASTQ and `.sra` inputs, tracks observed ACGT bases per UMI cycle (`uint64_t umi_acgt_seen`); if an interior cycle has zero ACGT bases across the entire file and at least 4 live cycles remain, masks only that dead cycle before `umi_is_valid` (sporadic `'N'` bases on live cycles and tile-local dead cycles remain strictly rejected; non-seekable pipes/FIFOs stay unmasked; for both FASTQ and `.sra` `--emit-shards`, any non-zero `umi_dead_mask` is recorded in the shard layout JSON so `merge` refuses mixed clean/dead-cycle shards while matching dead-cycle shards including `--spot-range` splits merge cleanly).
+- **Exact majority-zero-row, sorted-index column-shuffle, and non-canonical CSR invariance (`src/vernier/_native/vernier_quant.hpp`, incl. PR #10 by `@kvnloo`):** Accumulates row totals in `int64_t` fixed-point (`scale = 2^20`, with double fallback above `1e10`) and computes `u_med`, small-sample `n_pos < 20` handling, fold stratification, and BH denominators strictly over positive-count (`u > 0`) rows, eliminating 2x-zero-row collapse (Flex & 2M PBMC max diff 0.9901 to 0.0; 20%-thinned 2M PBMC with zeros kept 0 to 370) and sorted-index 5-column-shuffle drift (Flex 0.0051 / 2 flips to 0.0 / 0 flips; 2M PBMC 0.0209 to 0.0), while preserving PR #10's canonicalization of unsorted/duplicate CSR, `+Inf` filtering, and `n_genes == 0` zero-fill.
+- **100% `VER5` binary index compatibility & open constant inventory (`13 open`):** `src/vernier/_native/vernier_core.hpp` has 0 bytes diff vs. `3b7f02d9`; loading a v0.6.1 `VER5` index in v0.6.2 emits 0 warnings and produces 0.0 max `dX` / 0.0 max `dp` (0 flips). Open non-derived constants stand at 13 (12 carried from v0.6.1 + `>= 4` live UMI cycles guard for dead-cycle masking).
+
+### Verified Benchmarks (live paired `3b7f02d9` vs `v0.6.2`, 16 CPU threads)
+- Open pack `eval/vernier --mode full`: 7/7 blind exact layouts, 12/12 nulls pass, mean Jaccard 0.6000 to 0.5996, UMI Pearson 7/7 identical, peak RSS 4.58 to 4.58 GiB.
+- 2M PBMC end-to-end (3-run median): 19.98 to 20.00 s, peak RSS 3.48 to 3.48 GiB, 5-seed flips 2.43% to 2.24%.
+- 10x Flex end-to-end (3-run median): 70.60 to 70.17 s, peak RSS 4.79 to 4.79 GiB, 5-seed flips 2.94% to 2.34%, 10-seed flips 3.44% to 3.42%.
+- Ambient-only empty droplets (`91,047` rows `<50` UMI from 2M PBMC): 196 to 195 calls.
+
 ## v0.6.1 (2026-12-21)
 
 ### Fixed & Improved

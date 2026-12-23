@@ -450,9 +450,14 @@ def test_unbarcoded_ont_tso_and_corrupt_umi_rejection(tmp_path):
     sp_n20 = v.detect_chemistry([p1_n20, p2_n20]); ad_n20 = v.map_and_quantify([p1_n20, p2_n20])
     assert sp_n20.cb_len == 16 and sp_n20.umi_len == 20 and ad_n20.X.sum() == 0
 
+    # File-wide 100% dead interior UMI cycle 4: masked before umi_is_valid so live 9-bp UMI molecules recover,
+    # while sporadic single-cycle 'N' on a live UMI cycle (c4_sporadic) remains strictly rejected.
     p1_c4, p2_c4 = _make_pair("c4", lambda i, cb, u: cb + u[:4] + "N" + u[5:], lambda i, s: "I" * len(s))
     sp_c4 = v.detect_chemistry([p1_c4, p2_c4]); ad_c4 = v.map_and_quantify([p1_c4, p2_c4])
-    assert sp_c4.cb_len == 16 and sp_c4.umi_len == 10 and ad_c4.X.sum() == 0
+    assert sp_c4.cb_len == 16 and sp_c4.umi_len == 10 and 380 <= ad_c4.X.sum() <= 410
+    p1_c4s, p2_c4s = _make_pair("c4s", lambda i, cb, u: cb + (u[:4] + "N" + u[5:] if i % 2 == 0 else u), lambda i, s: "I" * len(s))
+    sp_c4s = v.detect_chemistry([p1_c4s, p2_c4s]); ad_c4s = v.map_and_quantify([p1_c4s, p2_c4s])
+    assert sp_c4s.cb_len == 16 and sp_c4s.umi_len == 10 and 150 <= ad_c4s.X.sum() <= 210
 
     p1_p50, p2_p50 = _make_pair("p50", lambda i, cb, u: cb + ("N" * 10 if i % 2 == 0 else u), lambda i, s: "I" * len(s))
     sp_p50 = v.detect_chemistry([p1_p50, p2_p50]); ad_p50 = v.map_and_quantify([p1_p50, p2_p50])

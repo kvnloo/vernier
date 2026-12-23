@@ -330,3 +330,47 @@ def test_end_to_end_tile_local_interior_dead_cycle_recovers_full_umi(tmp_path: P
     ad = v.map_and_quantify([p1, p2], chemistry=sp)
     assert ad.n_obs == 25, f"Expected 25 cells, got {ad.n_obs}"
     assert abs(float(ad.X.sum()) - 200.0) < 0.05, f"Expected ~200.0 full-UMI molecules, got {float(ad.X.sum())}"
+
+
+def test_end_to_end_file_wide_interior_dead_umi_cycle_recovers_live_molecules(tmp_path: Path):
+    """File-wide 100% 'N' interior UMI cycle (cycle 5 of 12-bp UMI) must be skipped before umi_is_valid
+    so all clean molecules recover on the remaining 11 live cycles, while sporadic 'N' bases on live cycles
+    remain rejected."""
+    fa, gtf, g1_tx, g2_tx = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    rng = random.Random(709)
+    bases = "ACGT"
+    cbs = _make_well_separated_strings(rng, 25, 16, min_dist=3)
+    loci = [g1_tx[0:90], g1_tx[120:210], g1_tx[240:330], g1_tx[360:450], g2_tx[0:90], g2_tx[120:210]]
+    r1_lines: list[str] = []
+    r2_lines: list[str] = []
+
+    for ci, cb in enumerate(cbs):
+        umis = _make_well_separated_strings(rng, 10, 12, min_dist=4)
+        for mi, umi in enumerate(umis):
+            umi_fw = umi[:5] + "N" + umi[6:]
+            r2 = loci[(ci + mi) % len(loci)]
+            for dup in range(3):
+                noise = "".join(bases[rng.randrange(4)] for _ in range(40))
+                r1 = cb + umi_fw + noise
+                r1_lines.append(f"@m{ci}_{mi}_{dup}\n{r1}\n+\n{'I' * len(r1)}\n")
+                r2_lines.append(f"@m{ci}_{mi}_{dup}\n{r2}\n+\n{'I' * len(r2)}\n")
+        bad_umis = _make_well_separated_strings(rng, 2, 12, min_dist=4)
+        for bi, bu in enumerate(bad_umis):
+            umi_bad = bu[:2] + "N" + bu[3:5] + "N" + bu[6:]
+            r2 = loci[(ci + bi + 3) % len(loci)]
+            for dup in range(2):
+                noise = "".join(bases[rng.randrange(4)] for _ in range(40))
+                r1 = cb + umi_bad + noise
+                r1_lines.append(f"@b{ci}_{bi}_{dup}\n{r1}\n+\n{'I' * len(r1)}\n")
+                r2_lines.append(f"@b{ci}_{bi}_{dup}\n{r2}\n+\n{'I' * len(r2)}\n")
+
+    p1, p2 = tmp_path / "fw_interior_dead_1.fq", tmp_path / "fw_interior_dead_2.fq"
+    p1.write_text("".join(r1_lines))
+    p2.write_text("".join(r2_lines))
+
+    sp = v.detect_chemistry([p1, p2])
+    assert sp.cb_spans == [(0, 16)] and sp.umi_span == (16, 28) and sp.umi_len == 12, sp.to_dict()
+    ad = v.map_and_quantify([p1, p2], chemistry=sp)
+    assert ad.n_obs == 25, f"Expected 25 cells, got {ad.n_obs}"
+    assert abs(float(ad.X.sum()) - 250.0) < 0.5, f"Expected ~250 live molecules (rejecting 50 sporadic-N reads), got {float(ad.X.sum())}"

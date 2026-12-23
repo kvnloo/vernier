@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Sequence
 import numpy as np
 
 
@@ -161,6 +162,10 @@ def get_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.vernier_probe_fastqs.restype = ctypes.c_int
+    lib.vernier_min_window_const_run.argtypes = [
+        ctypes.c_char_p, ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64,
+    ]
+    lib.vernier_min_window_const_run.restype = ctypes.c_int
     lib.vernier_index_signature.argtypes = [ctypes.c_void_p]
     lib.vernier_index_signature.restype = ctypes.c_char_p
     lib.vernier_map_and_quantify_paired_ex.argtypes = [
@@ -693,3 +698,15 @@ def call_cells_dm_gtest_native(
         out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
     )
     return out
+
+
+def min_window_const_run_native(
+    paths: Sequence[str | Path],
+    sra_stream_idx: int = 0,
+    max_reads: int = 160000,
+    block_reads: int = 2000,
+) -> int:
+    """Fast native C++20 streaming 2,000-read windowed constant-run scan (FASTQ/.fastq.gz/.sra)."""
+    lib = get_lib()
+    p_nl = "\n".join(str(p) for p in paths).encode("utf-8")
+    return int(lib.vernier_min_window_const_run(p_nl, int(sra_stream_idx), int(max_reads), int(block_reads)))

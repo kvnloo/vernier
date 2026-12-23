@@ -872,6 +872,23 @@ static inline void comp_bh_fdr(const std::vector<double>& pvals, std::vector<dou
     }
 }
 
+static inline void comp_bh_fdr_pos(const std::vector<double>& pvals, std::vector<double>& qvals, const std::vector<double>& u) {
+    const size_t n = pvals.size();
+    qvals.assign(n, 1.0);
+    std::vector<size_t> pord;
+    pord.reserve(n);
+    for (size_t i = 0; i < n; ++i) if (u[i] > 0.0) pord.push_back(i);
+    const size_t m = pord.size();
+    if (m == 0) return;
+    std::stable_sort(pord.begin(), pord.end(), [&](size_t a, size_t b) { return pvals[a] < pvals[b]; });
+    double run_min = 1.0;
+    for (int64_t r = static_cast<int64_t>(m) - 1; r >= 0; --r) {
+        double v = pvals[pord[static_cast<size_t>(r)]] * (double(m) / double(r + 1));
+        if (v < run_min) run_min = v;
+        qvals[pord[static_cast<size_t>(r)]] = std::min(1.0, run_min);
+    }
+}
+
 struct CompExact2SampleSaddle {
     std::vector<double> p, w;
     double mu1 = 0.0, var1 = 1e-12, w_max = 0.0, p_at_max = 0.0;
@@ -1071,11 +1088,6 @@ static inline int64_t call_cells_dm_gtest_csr(
     out_p_cell.assign(n_obs, 0.0f);
     out_is_cell.assign(n_obs, 0);
     if (n_obs == 0 || n_genes == 0) return 0;
-    if (n_obs < 20 || n_genes < 2) {
-        out_p_cell.assign(n_obs, 1.0f);
-        out_is_cell.assign(n_obs, 1);
-        return static_cast<int64_t>(n_obs);
-    }
 
     const int nt = std::max(1, n_threads);
     (void)nt;
@@ -1131,7 +1143,9 @@ static inline int64_t call_cells_dm_gtest_csr(
             indices.resize(w);
             data.resize(w);
         }
-        double ui = 0.0;
+        int64_t ui_q = 0;
+        double ui_big = 0.0;
+        bool use_big = false;
         uint64_t h = 14695981039346656037ULL;
         for (size_t p = row_start; p < indices.size(); ++p) {
             uint32_t g = indices[p];
@@ -1143,9 +1157,15 @@ static inline int64_t call_cells_dm_gtest_csr(
                 h ^= (static_cast<uint64_t>(g) << 32) ^ static_cast<uint64_t>(fbits);
                 h *= 1099511628211ULL;
             }
-            ui += c;
+            if (!use_big && c < 1e10 && std::abs(ui_q) < 4000000000000000000LL) {
+                ui_q += std::llround(c * 1048576.0);
+            } else {
+                if (!use_big) { ui_big = double(ui_q) * (1.0 / 1048576.0); use_big = true; }
+                ui_big += c;
+            }
             All_raw[g] += c;
         }
+        double ui = use_big ? ui_big : (double(ui_q) * (1.0 / 1048576.0));
         u[i] = ui;
         row_hash[i] = obs_hashes ? obs_hashes[i] : h;
         int ui_i = static_cast<int>(std::llround(ui));
@@ -1161,13 +1181,24 @@ static inline int64_t call_cells_dm_gtest_csr(
         if (u[a] != u[b]) return u[a] < u[b];
         return row_hash[a] < row_hash[b];
     });
-    const double u_med = u[ord[n_obs / 2]];
+    size_t pos0 = 0;
+    while (pos0 < n_obs && u[ord[pos0]] <= 0.0) ++pos0;
+    const size_t n_pos = n_obs - pos0;
+    if (n_pos == 0) return 0;
+    if (n_pos < 20 || n_genes < 2) {
+        for (size_t oi = pos0; oi < n_obs; ++oi) {
+            out_p_cell[ord[oi]] = 1.0f;
+            out_is_cell[ord[oi]] = 1;
+        }
+        return static_cast<int64_t>(n_pos);
+    }
+    const double u_med = u[ord[pos0 + n_pos / 2]];
 
     // =========================================================================
     // Component A: Exact 2-Sample 2xG Contingency-Table G-Test (Harmonic M_eff)
     // =========================================================================
     std::vector<uint8_t> amb_a(n_obs, 0), prev_called_a(n_obs, 0);
-    for (size_t i = 0; i < n_obs; ++i) if (u[i] <= u_med) amb_a[i] = 1;
+    for (size_t i = 0; i < n_obs; ++i) if (u[i] > 0.0 && u[i] <= u_med) amb_a[i] = 1;
     std::vector<double> pvals_a(n_obs, 1.0), qvals_a(n_obs, 1.0);
 
     for (int it = 0; it < 2; ++it) {
@@ -1211,7 +1242,7 @@ static inline int64_t call_cells_dm_gtest_csr(
         // and deconvolves flat backgrounds even in the presence of dominant genes.
         std::vector<double> p_act;
         double M_sim_eff = M_eff;
-        if (n_bc >= double(n_obs) - 0.5 && n_bc > 2.0) {
+        if (n_bc >= double(n_pos) - 0.5 && n_bc > 2.0) {
             double mean_inv_u = s_inv_u / n_bc;
             double siu_loo_avg = std::max(1e-12, s_inv_u - mean_inv_u);
             M_sim_eff = ((n_bc - 1.0) * (n_bc - 1.0)) / siu_loo_avg;
@@ -1478,14 +1509,14 @@ static inline int64_t call_cells_dm_gtest_csr(
                 pvals_a[i] = comp_shifted_gamma_sf(G2_obs[i], mu, sd, sk);
             }
         }
-        comp_bh_fdr(pvals_a, qvals_a);
+        comp_bh_fdr_pos(pvals_a, qvals_a, u);
         std::vector<uint8_t> cur_called(n_obs, 0);
         size_t n_call = 0;
-        for (size_t i = 0; i < n_obs; ++i) if (qvals_a[i] <= fdr_alpha) { cur_called[i] = 1; n_call++; }
+        for (size_t i = 0; i < n_obs; ++i) if (u[i] > 0.0 && qvals_a[i] <= fdr_alpha) { cur_called[i] = 1; n_call++; }
         if (n_call == 0 || cur_called == prev_called_a) break;
         prev_called_a = cur_called;
-        if (n_obs - n_call >= std::max<size_t>(20, n_obs / 20)) {
-            for (size_t i = 0; i < n_obs; ++i) amb_a[i] = cur_called[i] ? 0 : 1;
+        if (n_pos - n_call >= std::max<size_t>(20, n_pos / 20)) {
+            for (size_t i = 0; i < n_obs; ++i) amb_a[i] = (u[i] > 0.0 && !cur_called[i]) ? 1 : 0;
         } else break;
     }
 
@@ -1500,7 +1531,7 @@ static inline int64_t call_cells_dm_gtest_csr(
     std::vector<std::vector<uint8_t>> splits(N_SPLITS, std::vector<uint8_t>(n_obs, 0));
     std::mt19937_64 frng(mc_seed ^ 0x517cc1b727220a95ULL);
     for (int sp_i = 0; sp_i < N_SPLITS; ++sp_i) {
-        for (size_t base = 0; base < n_obs; base += K_FOLDS) {
+        for (size_t base = pos0; base < n_obs; base += K_FOLDS) {
             uint8_t perm[K_FOLDS];
             for (int k = 0; k < K_FOLDS; ++k) perm[k] = static_cast<uint8_t>(k);
             for (int k = K_FOLDS - 1; k > 0; --k) {
@@ -1514,7 +1545,7 @@ static inline int64_t call_cells_dm_gtest_csr(
     }
 
     std::vector<uint8_t> amb_b(n_obs, 0), prev_called_b(n_obs, 0);
-    for (size_t i = 0; i < n_obs; ++i) if (u[i] <= u_med) amb_b[i] = 1;
+    for (size_t i = 0; i < n_obs; ++i) if (u[i] > 0.0 && u[i] <= u_med) amb_b[i] = 1;
 
     for (int it = 0; it < 2; ++it) {
         std::vector<std::vector<double>> pvals_all(N_SPLITS, std::vector<double>(n_obs, 1.0));
@@ -1528,7 +1559,7 @@ static inline int64_t call_cells_dm_gtest_csr(
                 std::vector<size_t> tr_idx, te_idx;
                 tr_idx.reserve(n_obs / 2 + 8);
                 te_idx.reserve(n_obs / 2 + 8);
-                for (size_t i : ord) (fold[i] == static_cast<uint8_t>(f) ? te_idx : tr_idx).push_back(i);
+                for (size_t oi = pos0; oi < n_obs; ++oi) { size_t i = ord[oi]; (fold[i] == static_cast<uint8_t>(f) ? te_idx : tr_idx).push_back(i); }
             if (tr_idx.size() < 10 || te_idx.size() < 4) continue;
 
             std::sort(tr_idx.begin(), tr_idx.end(), [&](size_t a, size_t b) {
@@ -1712,21 +1743,21 @@ static inline int64_t call_cells_dm_gtest_csr(
             std::sort(v, v + N_SPLITS);
             pvals_b[i] = std::min(1.0, 2.0 * v[N_SPLITS / 2]);
         }
-        comp_bh_fdr(pvals_b, qvals_b);
+        comp_bh_fdr_pos(pvals_b, qvals_b, u);
         std::vector<uint8_t> cur_called(n_obs, 0);
         size_t n_call = 0;
-        for (size_t i = 0; i < n_obs; ++i) if (qvals_b[i] <= fdr_alpha) { cur_called[i] = 1; n_call++; }
+        for (size_t i = 0; i < n_obs; ++i) if (u[i] > 0.0 && qvals_b[i] <= fdr_alpha) { cur_called[i] = 1; n_call++; }
         if (n_call == 0 || cur_called == prev_called_b) break;
         prev_called_b = cur_called;
-        if (n_obs - n_call >= std::max<size_t>(20, n_obs / 20)) {
-            for (size_t i = 0; i < n_obs; ++i) amb_b[i] = cur_called[i] ? 0 : 1;
+        if (n_pos - n_call >= std::max<size_t>(20, n_pos / 20)) {
+            for (size_t i = 0; i < n_obs; ++i) amb_b[i] = (u[i] > 0.0 && !cur_called[i]) ? 1 : 0;
         } else break;
     }
 
     // Exact Bonferroni-of-2 combination under BH FDR control + smooth monotone posterior odds
     std::vector<double> pcomb(n_obs, 1.0), qcomb(n_obs, 1.0);
     for (size_t i = 0; i < n_obs; ++i) pcomb[i] = std::min(1.0, 2.0 * std::min(pvals_a[i], pvals_b[i]));
-    comp_bh_fdr(pcomb, qcomb);
+    comp_bh_fdr_pos(pcomb, qcomb, u);
 
     int64_t n_called = 0;
     for (size_t i = 0; i < n_obs; ++i) {

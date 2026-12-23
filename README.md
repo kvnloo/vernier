@@ -4,21 +4,22 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.6.1** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.6.2** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
 *Explainer film (4:30, 1080p60) — recorded on v0.4.0 (prior to the 2.9–3.8× CPU speedup and unique 1-edit whitelist matching in v0.4.1–v0.4.2). Full 1080p60 master MP4 is attached to the [v0.4.2 release](https://github.com/openevidence/vernier/releases/tag/v0.4.2).*
 
-## Known limitations (0.6.1)
+## Known limitations (0.6.2)
 
 - **Compositional calling vs. depth filtering:** Without a depth knee, 0.6.0 drops 174 of 1,228 real small lymphocytes on 2M PBMC (1,054 kept + 1 new = 1,055; cosine 0.966 to soup) and reduces thinned-PBMC recall (787/476/326/8 at 60/40/20/5%; 10% varies 9–228 across draws, 91 on our seed). All barcodes stay in the unfiltered matrix with `p_cell` (`alpha / (alpha + q)`) and UMIs.
 - **Pre-filtered matrices and single-line plates:** On pre-filtered PBMC cells alone, 0.6.0 calls 781 of 1,228; on a homogeneous one-cell-line 384-well plate with zero empties (identical to constant-density Poisson), it calls 0 of 384. Use the unfiltered matrix directly on pre-filtered or single-line plates.
 - **10x Flex and non-10x protocols:** On Flex (`SRR35596074`), 0.6.0 calls 8,479 vs. 4,096 in 0.5.2 but drops 512 of 4,096 (median 675 UMI) and adds 2,203 calls under 100 UMIs (39 at <=10 UMI; 40–99 across 5 seeds, median 68; guard has no effect there). Drop-seq (100% recall + 16,835 lower-UMI beads, Jaccard 0.0719) and 8-bp plates lower mean open Jaccard from 0.6825 to 0.5997.
-- **Residual low-UMI calls and seed flips:** The split-conformal guard cuts <=10-UMI calls to 13 on multi-lane PBMC v2 (5 <=5 UMI) and 10 on PBMC v3 (8 <=5 UMI); remaining <=10-UMI calls (and 6–10-UMI single-gene bursts) come from Component A's gamma tail. Five-seed union flip share is 1.96% (2M PBMC), 2.68% (Flex), 0.41% (500k 5'), and 29.6% (8/27) on 400k PBMC.
-- **No-UMI paired-end and prefix bias:** Blind paired-end mapping exits 3 when `umi_len == 0` to block scATAC-seq (pass `--allow-unbarcoded` for rare no-UMI Smart-seq2 like `SRR15905905`). Files whose constant prefix leaves <400 diverse reads inside the 160,000-read pilot still exit 3 (rescued prefix-biased files emit `droplet_ok` with confidence 0.0); standalone `probe()` multi-step pilot escalation currently applies to paired FASTQ files (`not is_sra`).
-- **Direct API, cross-species mapping, and open constants:** `call_cells_dm_gtest_native` expects raw counts (not log-normalized or binarized) and warns on `obs_names=None`. Wrong-species cross-mapping remains above STARsolo EM, full-GRCh38 mirroring leaves minor tie-break residuals, and 12 non-derived constants remain open (see `CHANGELOG.md`).
-- **Empty gel-bead shoulders in high-ambient libraries:** When 1-UMI barcode-error ghosts outnumber physical droplets and empty gel beads sit in a 100–499 UMI plateau, 0.6.0/0.6.1 can over-call those empty beads (e.g. SRR24710742, matching GEO GSM7417410: 74,186 called vs 12,672 author filtered, Jaccard 0.171). All droplets stay in the unfiltered matrix for offline re-calling once 0.7.0 ships.
+- **Residual low-UMI calls and seed flips:** The split-conformal guard cuts <=10-UMI calls to 13 on multi-lane PBMC v2 (5 <=5 UMI) and 10 on PBMC v3 (8 <=5 UMI); remaining <=10-UMI calls (and 6–10-UMI single-gene bursts) come from Component A's gamma tail. Five-seed union flip share is 2.24% (2M PBMC), 2.34% (Flex), 0.41% (500k 5'), and 29.6% (8/27) on 400k PBMC.
+- **No-UMI paired-end and prefix bias:** Paired-end mapping exits 3 when `umi_len == 0` to block scATAC-seq (pass `--allow-unbarcoded` for no-UMI Smart-seq2 like `SRR15905905`). Prefixes leaving <400 diverse reads in 160k reads exit 3; rescued 100%-duplicate prefixes emit `droplet_ok` with confidence 0.0 (0.996–0.998 at 80%–98%).
+- **Direct API, cross-species mapping, and open constants:** `call_cells_dm_gtest_native` expects raw counts (not log-normalized or binarized) and warns on `obs_names=None`. Wrong-species cross-mapping remains above STARsolo EM, full-GRCh38 mirroring leaves minor tie-break residuals, and 13 non-derived constants remain open (see `CHANGELOG.md`).
+- **Empty gel-bead shoulders in high-ambient libraries:** When 1-UMI ghosts outnumber physical droplets and empty gel beads form a 100–499 UMI plateau, 0.6.x can over-call them (e.g. `SRR24710742` / GEO `GSM7417410`: 74,186 vs 12,672 author cells, Jaccard 0.171). All droplets stay in the unfiltered matrix for the upcoming cell-caller rebuild.
+- **File-wide dead interior UMI recovery scope:** Masking a file-wide zero-ACGT interior UMI cycle (at least 4 live cycles) applies to seekable FASTQ and `.sra` files; `umi_dead_mask` is saved in shard layout metadata so `merge` refuses mixed clean/dead shards while matching dead-cycle shards merge cleanly. Pipes/FIFOs and stray-ACGT cycles stay unmasked.
 
 ## Why VERNIER?
 
@@ -27,6 +28,29 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 74.2 s (32 cores) into 3.15 GB (SI) on disk, with 4.5×–8.2× lower peak RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.6.2
+
+- **13.1x–13.8x faster non-RNA refusal (`vernier_min_window_const_run`):** A native C++20 windowed scanner (skipping `>20%`-N reads with equal per-lane quotas across multi-lane inputs) cuts 10x 5' Feature Barcode refusal from 67.34 s / 59.46 s to 4.87 s / 4.52 s while preserving v0.6.1 prefix-biased RNA rescues in `probe` and `map`.
+- **Single-mate `.sra` guard (`rc = 3`) and `--layout-from` enforcement:** Single-mate `.sra` archives (`ERR13381697`) and saved exit-3 `--layout-from` probe JSONs exit 3 (`single_mate_only`, vs. exit 1 in v0.6.1) unless `--allow-unbarcoded` is explicitly passed (recovering 357,618 counts in `1 x 63,140`).
+- **File-wide dead interior UMI cycle recovery:** On seekable FASTQ and `.sra` files, interior UMI cycles with zero ACGT bases file-wide (`>= 4` live cycles) are masked before `umi_is_valid` and saved in shard layout metadata, so `merge` refuses mixed clean/dead shards while matching dead-cycle shards (including `--spot-range` splits) merge cleanly.
+- **Zero-row, column-shuffle, and CSR invariance:** Fixed-point `int64_t` row totals and positive-count (`u > 0`) median/BH indexing eliminate 2x-zero-row collapse (0.9901 to 0.0) and sorted-index column-shuffle drift (0.0051–0.0209 to 0.0), building on PR #10 (`@kvnloo`) for non-canonical CSR, `+Inf`, and `n_genes == 0` hardening (`VER5` compatible; 13 open constants).
+
+| Verification Check (16 CPU threads) | v0.6.1 | v0.6.2 |
+|---|---:|---:|
+| Feature-barcode `probe` / `detect` refusal (3-run median) | 67.34 s / 59.46 s | 4.87 s / 4.52 s |
+| Prefix-biased RNA rescue (12k–150k @ 90% dup; 170k @ 100% dup refusal) | 4 / 4 & rc 3 | 4 / 4 & rc 3 |
+| Single-mate `.sra` (`ERR13381697`) exit without / with flag | 1 / 1 | 3 / 0 (357,618 counts) |
+| Flex sorted-index 5-col-shuffle / 2x-zero-row max diff | 0.0051 / 0.9901 | 0.0000 / 0.0000 |
+| 2M PBMC sorted-index 5-col-shuffle / 2x-zero-row max diff | 0.0209 / 0.9901 | 0.0000 / 0.0000 |
+| 20%-thinned 2M PBMC with all-zero rows kept (called) | 0 | 370 |
+| Open pack `eval/vernier` live paired blind exact layouts (7 datasets) | 7 / 7 | 7 / 7 |
+| Open pack `eval/vernier` live paired mean barcode Jaccard (7 datasets) | 0.6000 | 0.5996 |
+| Open pack `eval/vernier` peak RSS across 7 datasets | 4.58 GiB | 4.58 GiB |
+| 2M PBMC end-to-end wall time / peak RSS (3-run median) | 19.98 s / 3.48 GiB | 20.00 s / 3.48 GiB |
+| 10x Flex end-to-end wall time / peak RSS (3-run median) | 70.60 s / 4.79 GiB | 70.17 s / 4.79 GiB |
+| 2M PBMC / 10x Flex 5-seed union flip share | 2.43% / 2.94% | 2.24% / 2.34% |
+| `VER5` v0.6.1 index loaded in v0.6.2 (`max dX` / `max dp`) | — | 0.0 / 0.0 (0 warnings) |
 
 ## What's new in v0.6.1
 
@@ -266,7 +290,7 @@ Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026vernier,
   author  = {Tarashansky, Alexander},
   title   = {VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier},
-  version = {0.6.1},
+  version = {0.6.2},
   year    = {2026},
   url     = {https://github.com/openevidence/vernier}
 }

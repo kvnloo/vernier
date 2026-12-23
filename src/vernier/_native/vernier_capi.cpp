@@ -1688,6 +1688,203 @@ static char* dup_cstr(const std::string& s) {
     return out;
 }
 
+// Fast native C++20 streaming windowed constant-run scanner (FASTQ / .fastq.gz / .sra).
+// Scans contiguous `block_reads` windows up to `max_reads` reads, stopping immediately as soon
+// as any window has longest low-entropy run (cov >= 0.50 && H < 0.80 bits) < 10.
+// Returns min constant run across windows (0..150), or -1 on unreadable input.
+int vernier_min_window_const_run(
+    const char* paths_nl,
+    int sra_stream_idx,
+    uint64_t max_reads,
+    uint64_t block_reads
+) {
+    if (!paths_nl || !*paths_nl) return -1;
+    if (max_reads == 0) max_reads = 160000;
+    if (block_reads < 20) block_reads = 2000;
+
+    std::vector<std::string> paths;
+    {
+        std::string cur;
+        for (const char* p = paths_nl; *p; ++p) {
+            if (*p == '\n') { if (!cur.empty()) paths.push_back(cur); cur.clear(); }
+            else cur.push_back(*p);
+        }
+        if (!cur.empty()) paths.push_back(cur);
+    }
+    if (paths.empty()) return -1;
+
+    // Match Python _read_fq_paired_sample: subsample up to 8 evenly strided files when > 8 lanes are given.
+    std::vector<std::string> sampled_paths;
+    if (paths.size() > 8) {
+        sampled_paths.reserve(8);
+        const double step = double(paths.size()) / 8.0;
+        for (size_t i = 0; i < 8; ++i) sampled_paths.push_back(paths[static_cast<size_t>(double(i) * step)]);
+    } else {
+        sampled_paths = paths;
+    }
+
+    constexpr size_t MAX_L = 150;
+    auto score_counts = [](const uint32_t c_arr[MAX_L][4], const uint32_t v_arr[MAX_L], uint64_t wn) -> int {
+        int cur = 0, mx = 0;
+        const double inv_n = 1.0 / double(wn);
+        for (size_t i = 0; i < MAX_L; ++i) {
+            if (double(v_arr[i]) * inv_n >= 0.50) {
+                uint32_t tot = c_arr[i][0] + c_arr[i][1] + c_arr[i][2] + c_arr[i][3];
+                const double amb = 0.25 * double(v_arr[i] - tot);
+                const double inv_c = 1.0 / double(v_arr[i]);
+                double H = 0.0;
+                for (int b = 0; b < 4; ++b) {
+                    double eff = double(c_arr[i][b]) + amb;
+                    if (eff > 0.0) {
+                        double p = eff * inv_c;
+                        H -= p * std::log2(p);
+                    }
+                }
+                if (H < 0.80) {
+                    cur++;
+                    if (cur > mx) mx = cur;
+                } else {
+                    cur = 0;
+                }
+            } else {
+                cur = 0;
+            }
+        }
+        return mx;
+    };
+
+    auto run_scan = [&](bool skip_high_n, uint64_t& out_accepted, uint64_t& out_raw) -> int {
+        uint32_t cnt[MAX_L][4]{}, prev_cnt[MAX_L][4]{};
+        uint32_t cov[MAX_L]{}, prev_cov[MAX_L]{};
+        uint64_t win_n = 0, prev_n = 0;
+        bool has_prev = false;
+        int best_run = 999999;
+        bool saw_any_win = false;
+        out_accepted = 0;
+        out_raw = 0;
+
+        auto flush_window = [&](uint64_t min_n) -> bool {
+            if (win_n < min_n) return false;
+            saw_any_win = true;
+            int mx = score_counts(cnt, cov, win_n);
+            if (mx < best_run) best_run = mx;
+            std::memset(cnt, 0, sizeof(cnt));
+            std::memset(cov, 0, sizeof(cov));
+            win_n = 0;
+            return best_run < 10;
+        };
+
+        auto observe_seq = [&](const std::string& seq) -> bool {
+            if (seq.empty()) return false;
+            out_raw++;
+            if (skip_high_n) {
+                size_t n_bad = 0;
+                for (char ch : seq) {
+                    if (ch == 'N' || ch == 'n') ++n_bad;
+                }
+                if (n_bad * 5 > seq.size()) return false;
+            }
+            const size_t lim = std::min<size_t>(seq.size(), MAX_L);
+            for (size_t i = 0; i < lim; ++i) {
+                cov[i]++;
+                switch (seq[i]) {
+                    case 'A': case 'a': cnt[i][0]++; break;
+                    case 'C': case 'c': cnt[i][1]++; break;
+                    case 'G': case 'g': cnt[i][2]++; break;
+                    case 'T': case 't': case 'U': case 'u': cnt[i][3]++; break;
+                    default: break;
+                }
+            }
+            win_n++;
+            out_accepted++;
+            if (win_n >= block_reads) {
+                if (!saw_any_win && !has_prev) {
+                    std::memcpy(prev_cnt, cnt, sizeof(cnt));
+                    std::memcpy(prev_cov, cov, sizeof(cov));
+                    prev_n = win_n;
+                    has_prev = true;
+                    std::memset(cnt, 0, sizeof(cnt));
+                    std::memset(cov, 0, sizeof(cov));
+                    win_n = 0;
+                    return false;
+                }
+                if (has_prev) {
+                    saw_any_win = true;
+                    int mx0 = score_counts(prev_cnt, prev_cov, prev_n);
+                    if (mx0 < best_run) best_run = mx0;
+                    has_prev = false;
+                    if (best_run < 10) {
+                        std::memset(cnt, 0, sizeof(cnt));
+                        std::memset(cov, 0, sizeof(cov));
+                        win_n = 0;
+                        return true;
+                    }
+                }
+                return flush_window(block_reads);
+            }
+            return false;
+        };
+
+        if (sampled_paths.size() == 1 && is_sra_file_path(sampled_paths[0])) {
+            SraLayout slay = inspect_sra_layout(sampled_paths[0]);
+            int seg = (sra_stream_idx == 1 && slay.is_paired) ? slay.seg1_idx : slay.seg0_idx;
+            if (seg < 0 || slay.num_spots == 0) return 0;
+            SraCursor cur;
+            cur.open(sampled_paths[0], /*need_qual=*/false, /*need_meta=*/true, 4ULL * 1024ULL * 1024ULL);
+            const uint64_t lim_s = std::min<uint64_t>(max_reads * 5ULL, slay.num_spots);
+            std::string s0, q0, s1, q1;
+            for (uint64_t k = 0; k < lim_s && out_accepted < max_reads; ++k) {
+                if (!cur.read_spot(cur.first_row + static_cast<int64_t>(k), seg, -1, false, false, s0, q0, s1, q1)) break;
+                if (observe_seq(s0)) return best_run;
+            }
+        } else {
+            std::string id, seq, qual;
+            const size_t n_files = sampled_paths.size();
+            const uint64_t per_clean_lim = std::max<uint64_t>(1ULL, (max_reads + n_files - 1ULL) / n_files);
+            const uint64_t per_raw_lim = std::max<uint64_t>(200000ULL / n_files, per_clean_lim * 5ULL);
+            for (const auto& fp : sampled_paths) {
+                if (out_accepted >= max_reads) break;
+                const uint64_t file_clean_start = out_accepted;
+                uint64_t file_raw = 0;
+                GzFastqReader fr(fp);
+                while (out_accepted < max_reads &&
+                       (out_accepted - file_clean_start) < per_clean_lim &&
+                       file_raw < per_raw_lim &&
+                       fr.next_read(id, seq, qual)) {
+                    file_raw++;
+                    if (observe_seq(seq)) return best_run;
+                }
+            }
+        }
+        if (has_prev) {
+            for (size_t i = 0; i < MAX_L; ++i) {
+                cov[i] += prev_cov[i];
+                for (int b = 0; b < 4; ++b) cnt[i][b] += prev_cnt[i][b];
+            }
+            win_n += prev_n;
+            has_prev = false;
+            flush_window(20ULL);
+        } else if (win_n >= (saw_any_win ? 400ULL : 20ULL)) {
+            flush_window(saw_any_win ? 400ULL : 20ULL);
+        }
+        return saw_any_win ? best_run : 0;
+    };
+
+    try {
+        uint64_t clean_n = 0, raw_n = 0;
+        int res = run_scan(/*skip_high_n=*/true, clean_n, raw_n);
+        // Match Python _read_fq_paired_sample raw-read fallback when almost every read has >20% N.
+        if (raw_n == 0ULL) return -1;
+        if (clean_n < std::min<uint64_t>(500ULL, raw_n) && raw_n >= 20ULL) {
+            uint64_t fb_acc = 0, fb_raw = 0;
+            res = run_scan(/*skip_high_n=*/false, fb_acc, fb_raw);
+        }
+        return res;
+    } catch (...) {
+        return -1;
+    }
+}
+
 // Single-pass streaming FASTQ preflight probe (works on .fastq.gz, .fastq, FIFOs, and stdin "-").
 // Reads at most max_reads records/pairs, strictly validates zlib CRC32/ISIZE and 4-line FASTQ
 // structure, computes exact read-length quantiles & dead-cycle-N positions, and returns sampled
@@ -2208,6 +2405,9 @@ const char* vernier_map_and_quantify_paired_ex(
         const bool need_q1 = is_ss3 ? (ss3_tag_stream == 0) : (need_tech_q && (cb_stream == 0));
         const bool need_q2 = is_ss3 ? (ss3_tag_stream != 0) : (need_tech_q && (cb_stream != 0));
         bool umi_qual_uniform = false;
+        // File-wide dead interior UMI cycle bitmask (zero constants: a cycle j is masked ONLY if 0 ACGT bases
+        // are observed at j across the entire file and >= 4 live UMI cycles remain; tile-local dead cycles stay unmasked).
+        uint64_t umi_dead_mask = 0;
         bool stream_qual_checked = !need_tech_q;
         if (need_tech_q && !is_sra) {
             bool any_ns = false;
@@ -2317,10 +2517,18 @@ const char* vernier_map_and_quantify_paired_ex(
                     }
                     if (umi_span.second > umi_span.first) {
                         if (umi_span.second > int(tech.size())) ok_cb = false;
-                        else {
+                        else if (__builtin_expect(umi_dead_mask == 0, 1)) {
                             umi_tmp.assign(tech, umi_span.first, umi_span.second - umi_span.first);
                             if (umi_span.second <= int(tech_q.size()))
                                 umiq_tmp.assign(tech_q, umi_span.first, umi_span.second - umi_span.first);
+                        } else {
+                            const int ulen_raw = umi_span.second - umi_span.first;
+                            const bool has_tq = (umi_span.second <= int(tech_q.size()));
+                            for (int uj = 0; uj < ulen_raw; ++uj) {
+                                if (uj < 64 && ((umi_dead_mask >> uj) & 1ULL)) continue;
+                                umi_tmp.push_back(tech[umi_span.first + uj]);
+                                if (has_tq) umiq_tmp.push_back(tech_q[umi_span.first + uj]);
+                            }
                         }
                     }
                 }
@@ -2524,7 +2732,7 @@ const char* vernier_map_and_quantify_paired_ex(
         if (is_sra) {
             const std::string& sra_path = r1_paths[0];
             SraLayout slay = inspect_sra_layout(sra_path);
-            if (!slay.is_paired) {
+            if (!slay.is_paired && !is_smartseq) {
                 throw std::runtime_error("Input .sra archive has only 1 read segment (not paired): " + sra_path);
             }
             if (has_spot_range) {
@@ -2552,6 +2760,10 @@ const char* vernier_map_and_quantify_paired_ex(
             std::vector<MinHashPilot> tls_mhp;
             tls_mhp.reserve(static_cast<size_t>(p_nt));
             for (int i = 0; i < p_nt; ++i) tls_mhp.emplace_back(1000);
+            const int sra_ulen_chk = (!is_ss3 && !is_smartseq && !is_stagger && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
+            const uint64_t sra_full_umi_mask = (sra_ulen_chk > 0 && sra_ulen_chk <= 64) ? ((sra_ulen_chk == 64) ? ~0ULL : ((1ULL << sra_ulen_chk) - 1ULL)) : 0ULL;
+            std::vector<uint64_t> tls_umi_acgt(static_cast<size_t>(p_nt), 0ULL);
+            std::vector<uint8_t> tls_umi_any(static_cast<size_t>(p_nt), 0);
             std::string p_err;
             uint64_t pilot_spots_read = 0;
             #pragma omp parallel for num_threads(p_nt) schedule(static, 1) reduction(+:pilot_spots_read)
@@ -2568,6 +2780,15 @@ const char* vernier_map_and_quantify_paired_ex(
                         const int tech_seg_p = (!is_smartseq && !is_ss3) ? ((cb_stream == 0) ? slay.seg0_idx : slay.seg1_idx) : -1;
                         if (cur.read_spot(rid, cdna_seg, tech_seg_p, false, false, ps, pq, dummy1, dummy2)) {
                             pilot_spots_read++;
+                            if (__builtin_expect(sra_full_umi_mask != 0ULL && tls_umi_acgt[static_cast<size_t>(part)] != sra_full_umi_mask, 0) &&
+                                tech_seg_p >= 0 && int(dummy1.size()) >= umi_span.second) {
+                                tls_umi_any[static_cast<size_t>(part)] = 1;
+                                uint64_t m_loc = tls_umi_acgt[static_cast<size_t>(part)];
+                                for (int uj = 0; uj < sra_ulen_chk; ++uj) {
+                                    if (base2bit(dummy1[umi_span.first + uj]) < 4) m_loc |= (1ULL << uj);
+                                }
+                                tls_umi_acgt[static_cast<size_t>(part)] = m_loc;
+                            }
                             if (ps.size() >= 20) {
                                 if (tech_seg_p >= 0 && !dummy1.empty()) lm.consider_mol(dummy1, "", ps);
                                 else lm.consider(ps);
@@ -2587,6 +2808,16 @@ const char* vernier_map_and_quantify_paired_ex(
             MinHashPilot mhp(1000);
             for (auto& lm : tls_mhp) {
                 for (const auto& it : lm.extract_items()) mhp.consider_key(it.key, it.seq);
+            }
+            uint64_t sra_umi_acgt = 0ULL;
+            bool sra_umi_any = false;
+            for (int part = 0; part < p_nt; ++part) {
+                sra_umi_acgt |= tls_umi_acgt[static_cast<size_t>(part)];
+                if (tls_umi_any[static_cast<size_t>(part)]) sra_umi_any = true;
+            }
+            if (sra_umi_any && sra_full_umi_mask != 0ULL && sra_umi_acgt != sra_full_umi_mask &&
+                __builtin_popcountll(sra_umi_acgt) >= 4) {
+                umi_dead_mask = sra_full_umi_mask ^ sra_umi_acgt;
             }
             if (need_tech_q) {
                 SraCursor qcur;
@@ -2766,6 +2997,10 @@ const char* vernier_map_and_quantify_paired_ex(
                 const auto& cdna_paths = is_ss3 ? ((ss3_tag_stream == 0) ? r2_paths : r1_paths) : (is_smartseq ? r1_paths : ((cb_stream == 0) ? r2_paths : r1_paths));
                 const auto& tech_paths = (cb_stream == 0) ? r1_paths : r2_paths;
                 const bool use_mol_dedup = (!is_smartseq && !is_ss3 && tech_paths.size() == cdna_paths.size());
+                const int ulen_chk = (!is_stagger && use_mol_dedup && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
+                const uint64_t full_umi_mask = (ulen_chk > 0 && ulen_chk <= 64) ? ((ulen_chk == 64) ? ~0ULL : ((1ULL << ulen_chk) - 1ULL)) : 0ULL;
+                uint64_t umi_acgt_seen = 0ULL;
+                bool umi_any_seen = false;
                 uint64_t seen = 0;
                 std::string pid, ps, pq, tid, ts, tq;
                 for (size_t fi = 0; fi < cdna_paths.size(); ++fi) {
@@ -2801,6 +3036,13 @@ const char* vernier_map_and_quantify_paired_ex(
                             size_t n_got = std::min(c_buf.size(), t_buf.size());
                             if (n_got == 0) break;
                             for (size_t k = 0; k < n_got; ++k) {
+                                if (__builtin_expect(full_umi_mask != 0ULL && umi_acgt_seen != full_umi_mask, 0) &&
+                                    int(t_buf[k].size()) >= umi_span.second) {
+                                    umi_any_seen = true;
+                                    for (int uj = 0; uj < ulen_chk; ++uj) {
+                                        if (base2bit(t_buf[k][umi_span.first + uj]) < 4) umi_acgt_seen |= (1ULL << uj);
+                                    }
+                                }
                                 if (c_buf[k].size() >= 20) mhp.consider_mol(t_buf[k], "", c_buf[k]);
                             }
                             seen += n_got;
@@ -2813,6 +3055,10 @@ const char* vernier_map_and_quantify_paired_ex(
                         }
                     }
                     if (max_reads > 0 && seen >= max_reads) break;
+                }
+                if (umi_any_seen && full_umi_mask != 0ULL && umi_acgt_seen != full_umi_mask &&
+                    __builtin_popcountll(umi_acgt_seen) >= 4) {
+                    umi_dead_mask = full_umi_mask ^ umi_acgt_seen;
                 }
             }
             auto pilot = mhp.extract();
@@ -2852,7 +3098,16 @@ const char* vernier_map_and_quantify_paired_ex(
             smeta.index_sha256 = compute_index_sha256(idx);
             smeta.n_genes = static_cast<uint32_t>(idx.gtf.genes.size());
             smeta.n_txs = static_cast<uint32_t>(idx.gtf.transcripts.size());
-            smeta.layout_json = (layout_json_cstr && layout_json_cstr[0]) ? std::string(layout_json_cstr) : std::string("{}");
+            std::string lj = (layout_json_cstr && layout_json_cstr[0]) ? std::string(layout_json_cstr) : std::string("{}");
+            if (umi_dead_mask != 0ULL) {
+                const size_t close_pos = lj.rfind('}');
+                if (close_pos != std::string::npos) {
+                    const size_t open_pos = lj.find('{');
+                    const bool empty_obj = (open_pos != std::string::npos && lj.find_first_not_of(" \t\r\n", open_pos + 1) == close_pos);
+                    lj.insert(close_pos, (empty_obj ? "\"umi_dead_mask\":" : ",\"umi_dead_mask\":") + std::to_string(umi_dead_mask));
+                }
+            }
+            smeta.layout_json = lj;
             smeta.source_id = (source_id_cstr && source_id_cstr[0]) ? std::string(source_id_cstr) : file_stem(r1_paths[0]);
             smeta.spot_start = eff_spot_start;
             smeta.spot_end = eff_spot_end;

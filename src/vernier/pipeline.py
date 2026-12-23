@@ -7,7 +7,7 @@ from typing import Sequence
 
 import json
 from ._native_bridge import NativeIndex, is_sra_path, probe_fastqs_native
-from .chemistry import ChemistrySpec, UnresolvedChemistryError, infer_chemistry, infer_chemistry_from_streams
+from .chemistry import ChemistrySpec, UnresolvedChemistryError, _make_native_const_run_cb, infer_chemistry, infer_chemistry_from_streams
 from .seqspec_io import export_seqspec, load_seqspec
 
 
@@ -60,6 +60,7 @@ class Vernier:
                 return infer_chemistry_from_streams(
                     streams, native_index=self.index, max_pilot_reads=max_pilot_reads,
                     grow_paired_cb=(_grow_sra if len(streams) == 2 else None),
+                    cdna_const_run_cb=_make_native_const_run_cb([p_single]),
                     skipped_n_head=bool(stats.get("skipped_n_head", False)),
                 )
             return infer_chemistry([p_single], native_index=self.index, max_pilot_reads=max_pilot_reads)
@@ -135,7 +136,17 @@ class Vernier:
         if chemistry is not None:
             chem = chemistry
         elif layout_from is not None:
-            chem = ChemistrySpec.from_probe_json(layout_from)
+            raw_probe = layout_from if isinstance(layout_from, dict) else json.loads(Path(layout_from).read_text())
+            raw_rc = raw_probe.get("exit_code")
+            if raw_rc is not None and int(raw_rc) == 3 and not allow_unbarcoded:
+                raise UnresolvedChemistryError(
+                    f"Saved probe layout recorded exit_code=3 (status={raw_probe.get('status', 'unresolved')!r}). "
+                    "Pass allow_unbarcoded=True (--allow-unbarcoded) to override a non-droplet/single-mate probe rejection.",
+                    status=str(raw_probe.get("status", "unresolved")),
+                    exit_code=3,
+                    diagnostics={"probe": raw_probe},
+                )
+            chem = ChemistrySpec.from_probe_json(raw_probe)
         elif seqspec is not None:
             chem = load_seqspec(seqspec)
         else:
@@ -150,6 +161,14 @@ class Vernier:
                     except OSError:
                         pass
             chem = self.detect_chemistry(sra_path if is_sra else detect_pair)
+            if is_sra and chem.mode == "single_end_no_cb" and not allow_unbarcoded:
+                raise UnresolvedChemistryError(
+                    "VERNIER detected only one biological read segment with no cell barcode in this .sra archive. "
+                    "Pass allow_unbarcoded=True (--allow-unbarcoded) to quantify single-mate plate/Smart-seq2 .sra runs.",
+                    status="single_mate_only",
+                    exit_code=3,
+                    diagnostics={"inferred_layout": chem.to_dict()},
+                )
             if chem.mode == "long_read_no_cb" and not allow_unbarcoded:
                 raise UnresolvedChemistryError(
                     "VERNIER could not resolve a cell barcode in long-read input (mode=long_read_no_cb, cb_len=0). "
@@ -214,7 +233,7 @@ class Vernier:
 
         if is_paired:
             anchor_spec = ""
-            if chem.mode == "paired_no_cb":
+            if chem.mode in ("paired_no_cb", "single_end_no_cb", "long_read_no_cb"):
                 anchor_spec = "__PAIRED_NO_CB__"
             elif chem.mode == "smartseq3_umi":
                 tag_s, _, sp_s = chem.anchor_seq.partition("|")

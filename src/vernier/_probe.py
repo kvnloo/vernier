@@ -1,6 +1,8 @@
 """Fast, zero-tuning, streaming FASTQ preflight probe for VERNIER."""
 from __future__ import annotations
 
+import stat
+
 from collections import Counter
 import csv
 from pathlib import Path
@@ -18,6 +20,7 @@ from .chemistry import (
     _cross_locus_agreement_combinatorial_lobo,
     _pos_entropy_and_cov,
     _read_fq_paired_sample,
+    _make_native_const_run_cb,
     infer_chemistry_from_streams,
 )
 
@@ -254,10 +257,24 @@ def probe(
     pilot_limit = min(10000, max(1, len(streams[0])))
     infer_streams = [st[:pilot_limit] for st in streams]
     grow_cb = None
-    if is_paired and (not bool(stats.get("is_sra", False))) and r2_paths is not None:
+    const_run_cb = None
+    if is_paired and bool(stats.get("is_sra", False)):
+        const_run_cb = _make_native_const_run_cb([Path(r1_paths[0])])
+    elif is_paired and (not bool(stats.get("is_sra", False))) and r2_paths is not None:
         r1_p0 = [Path(p) for p in r1_paths]
         r2_p0 = [Path(p) for p in r2_paths]
-        grow_cb = lambda gn: _read_fq_paired_sample(r1_p0, r2_p0, gn)[:2]
+        all_reg = True
+        for p in r1_p0 + r2_p0:
+            try:
+                if str(p) == "-" or not (p.exists() and stat.S_ISREG(p.stat().st_mode)):
+                    all_reg = False
+                    break
+            except OSError:
+                all_reg = False
+                break
+        if all_reg:
+            grow_cb = lambda gn: _read_fq_paired_sample(r1_p0, r2_p0, gn)[:2]
+            const_run_cb = _make_native_const_run_cb([r1_p0, r2_p0])
     spec: ChemistrySpec | None = None
     infer_err: str | None = None
     try:
@@ -268,6 +285,7 @@ def probe(
             skipped_n_head=bool(stats.get("skipped_n_head", False)),
             is_multi_file=(len(r1_paths) > 1),
             grow_paired_cb=grow_cb,
+            cdna_const_run_cb=const_run_cb,
         )
     except ValueError as exc:
         infer_err = str(exc)
