@@ -84,7 +84,7 @@ def _droplet_confidence(spec: ChemistrySpec, streams: list[list[str]]) -> float:
         return 0.0
     st_cb = streams[spec.cb_stream][:3000]
     st_cdna = streams[1 - spec.cb_stream][:3000]
-    L = min(max(b for _, b in spec.cb_spans), 90)
+    L = max(b for _, b in spec.cb_spans)
     if L < 6 or not st_cb:
         return 0.0
     H, _ = _pos_entropy_and_cov(st_cb, L)

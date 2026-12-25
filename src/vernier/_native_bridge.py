@@ -150,6 +150,8 @@ def get_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_int),
     ]
+    lib.vernier_fit_linked.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+    lib.vernier_fit_linked.restype = ctypes.c_void_p
     lib.vernier_free_cstr.argtypes = [ctypes.c_void_p]
     lib.vernier_free_cstr.restype = None
     lib.vernier_probe_fastqs.argtypes = [
@@ -624,6 +626,17 @@ def probe_fastqs_native(
                 s1.append(b)
         return stats, [s0, s1]
     return stats, [pilot_txt.splitlines()]
+
+
+def fit_linked_layout(reads: Sequence[str], mates: Sequence[str] = (), n_threads: int = 0) -> str:
+    """Layout of a barcode built from several linker-joined parts, learned from technical reads and their cDNA mates; "" when there is none."""
+    lib = get_lib()
+    ptr = lib.vernier_fit_linked("\n".join(reads).encode(), "\n".join(m or "N" for m in mates).encode(), int(n_threads))
+    try:
+        return ctypes.cast(ptr, ctypes.c_char_p).value.decode() if ptr else ""
+    finally:
+        if ptr:
+            lib.vernier_free_cstr(ptr)
 
 
 def is_sra_path(path: str | Path) -> bool:

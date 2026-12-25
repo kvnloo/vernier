@@ -3,6 +3,10 @@
 #include "vernier_quant.hpp"
 #include "vernier_sra.hpp"
 #include "vernier_shard.hpp"
+#include "vernier_linked.hpp"
+#include "vernier_source.hpp"
+#include <tuple>
+#include <numeric>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -570,6 +574,32 @@ static inline void count_cigar_errors(
     }
 }
 
+// By gene: 2 x its place + 1 if it has an intron. Genes on one strand that share exonic sequence are in one place.
+static std::vector<uint32_t> gene_forms(const decltype(VernierIndex::gtf)& gtf) {
+    const size_t G = gtf.genes.size();
+    std::vector<uint32_t> place(G), by(G), open;
+    std::iota(place.begin(), place.end(), 0U);
+    std::iota(by.begin(), by.end(), 0U);
+    std::sort(by.begin(), by.end(), [&](uint32_t a, uint32_t b) { return std::tie(gtf.genes[a].start, a) < std::tie(gtf.genes[b].start, b); });
+    const auto root = [&](uint32_t g) { while (place[g] != g) g = place[g] = place[place[g]]; return g; };
+    const auto share = [&](uint32_t a, uint32_t b) {
+        const auto &x = gtf.genes[a].merged_exons, &y = gtf.genes[b].merged_exons;
+        for (size_t i = 0, j = 0; i < x.size() && j < y.size();) {
+            if (std::max(x[i].first, y[j].first) < std::min(x[i].second, y[j].second)) return true;
+            if (x[i].second < y[j].second) ++i; else ++j;
+        }
+        return false;
+    };
+    for (uint32_t g : by) {
+        std::erase_if(open, [&](uint32_t o) { return gtf.genes[o].end <= gtf.genes[g].start; });
+        for (uint32_t o : open) if (gtf.genes[o].strand == gtf.genes[g].strand && share(o, g)) place[root(o)] = root(g);
+        open.push_back(g);
+    }
+    std::vector<uint32_t> v(G);
+    for (size_t g = 0; g < G; ++g) v[g] = 2U * root(uint32_t(g)) + (gtf.genes[g].is_multi_exon ? 1U : 0U);
+    return v;
+}
+
 static PilotCalibration run_pilot_calibration(
     const std::vector<std::string>& pilot_seqs,
     const VernierIndex& idx,
@@ -665,6 +695,23 @@ static PilotCalibration run_pilot_calibration(
             else if (ff <= 0.20 && z <= -Z_ALPHA_1E3) cal.inferred_strand = -1;
             else cal.inferred_strand = 0;
         }
+    }
+
+    {
+        // Where reads fall in a transcript, from every calibration read that belongs to one gene.
+        std::vector<std::vector<PositionModel::Place>> at(pilot_sorted.size());
+        #pragma omp parallel for num_threads(nt) schedule(dynamic, 16)
+        for (size_t i = 0; i < pilot_sorted.size(); ++i) {
+            const AlignmentResult r = align_read_fast(pilot_sorted[i], idx, cal.sm, cal.inferred_strand);
+            if (r.mapped && r.score >= ka_floor + PilotCalibration::ALPHA_BITS && r.gene_hits.size() == 1)
+                idx.gtf.splice_evidence(r.gene_hits[0], r.ref_blocks, idx.genome, &at[i]);
+        }
+        std::vector<PositionModel::Place> seen;
+        for (const auto& v : at) if (!v.empty()) seen.push_back(*std::min_element(v.begin(), v.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.after, a.before, a.length, a.retained) < std::tie(b.after, b.before, b.length, b.retained); }));
+        auto model = std::make_shared<PositionModel>();
+        model->learn(seen);
+        cal.sm.position = model;
     }
 
     // Known-scale (beta = 1 / ln 2) exponential-tail location estimate over Eulerian dinucleotide shuffles
@@ -769,6 +816,118 @@ static inline void apply_null_gate(
     }
 }
 
+// Every substituted base between a read and the place it aligned to: '=' at a matching base and 'X' at a mismatch
+// (indels are skipped because deletions have no base quality and insertions have no reference base). `state` is in read
+// order; `sites` takes every place compared (4: as the reference, else the base that is there instead). False when the
+// blocks alone cannot tell (an indel inside).
+static inline bool read_differences(const std::string& seq, const AlignmentResult& r, const PackedGenome& g, std::string& state, uint32_t& n, uint32_t& x, std::vector<uint64_t>* sites = nullptr) {
+    static const auto comp = [](uint8_t b) -> uint8_t { return b < 4 ? uint8_t(3 - b) : b; };
+    const size_t L = seq.size();
+    state.assign(L, ' '); n = 0; x = 0;
+    auto base = [&](size_t i) -> uint8_t { return r.is_rc ? comp(base2bit(seq[L - 1 - i])) : base2bit(seq[i]); };
+    auto at = [&](size_t i) -> char& { return state[r.is_rc ? L - 1 - i : i]; };
+    auto pair = [&](size_t i, uint64_t p) {
+        const uint8_t a = base(i), b = g.get_base_safe(p);
+        if (a > 3 || b > 3) return;
+        const bool same = a == b;
+        at(i) = same ? '=' : 'X'; ++n; x += !same;
+        if (sites) sites->push_back(p << 3 | (same ? 4 : a));
+    };
+    if (r.cigar.empty()) {
+        uint64_t len = 0;
+        for (const auto& [a, b] : r.ref_blocks) len += b - a;
+        if (r.ref_blocks.empty() || len + r.lead_soft_clip + r.trail_soft_clip != L) return false;
+        size_t i = r.lead_soft_clip;
+        for (const auto& [a, b] : r.ref_blocks) for (uint64_t p = a; p < b; ++p) pair(i++, p);
+        return true;
+    }
+    size_t i = 0; uint64_t p = g.chroms[r.chrom_idx].offset + r.ref_start;
+    for (const auto& [len, op] : r.cigar) {
+        if (op == 'S') i += size_t(len);
+        else if (op == 'N') p += uint64_t(len);
+        else if (op == 'D') p += uint64_t(len);          // a base that is missing has no quality to weigh it by
+        else if (op == 'I') i += size_t(len);
+        else for (int k = 0; k < len && i < L; ++k) pair(i++, p++);
+    }
+    return true;
+}
+
+// What a read's differences say about where it came from. `by_quality` tells whether its base qualities mattered: when they
+// did not, reads of one sequence can share the answer.
+static inline SourceTest::Evidence source_evidence(const std::string& seq, const char* qual, int flat_q, const SourceTest& test, const AlignmentResult& r, const VernierIndex& idx, const PilotCalibration& cal, int8_t strand, bool& by_quality) {
+    static thread_local std::string state;
+    uint32_t n = 0, x = 0;
+    by_quality = false;
+    if (!read_differences(seq, r, idx.genome, state, n, x)) {        // look again, base by base
+        const AlignmentResult full = align_read_fast(seq, idx, cal.sm, strand, true, false);
+        if (!full.mapped) return {};
+        read_differences(seq, full, idx.genome, state, n, x);
+    }
+    if (x == 0) return test.unvaried(n);
+    std::array<uint32_t, 94> same{}, diff{};
+    if (flat_q >= 0) { same[size_t(flat_q)] = n - x; diff[size_t(flat_q)] = x; return test.weigh(same, diff); }
+    if (!qual) return {};
+    by_quality = true;
+    for (size_t i = 0; i < state.size(); ++i) if (state[i] != ' ') (state[i] == 'X' ? diff : same)[size_t(std::clamp(int(uint8_t(qual[i])) - 33, 0, 93))]++;
+    return test.weigh(same, diff);
+}
+
+// How far the qualities of this library can be believed, learned from the calibration reads. Where every base claims one
+// and the same quality they say nothing about which bases were misread: the error rate is then learned together with the
+// share of reads that comes from elsewhere. Whatever divergence all reads have in common is taken for error, so that only
+// reads that differ more than the rest of their library can stand out.
+struct QualityContrast {
+    int first = -1; bool varies = false, decided = false;
+    int flat_q = -1;                                         // the learned error rate, as a quality; -1 when qualities vary
+    std::shared_ptr<const SourceTest> test{&SourceTest::get(), [](const SourceTest*) {}};
+    void see(const char* q, size_t n) { for (size_t i = 0; i < n && !varies; ++i) { if (first < 0) first = uint8_t(q[i]); varies = uint8_t(q[i]) != first; } }
+    void decide(const std::vector<std::string>& pilot, const std::vector<std::string>& quals, const VernierIndex& idx, const PilotCalibration& cal, int nt) {
+        (void)nt;
+        decided = true;
+        // Decide whether base qualities vary from the order-free calibration sample (not only the first batch),
+        // preserving full-file read-order and lane-order invariance for mixed-quality libraries.
+        for (const auto& q : quals) { see(q.data(), q.size()); if (varies) break; }
+        std::vector<std::pair<uint32_t, uint32_t>> seen(pilot.size(), {0, 0});
+        std::vector<std::string> state(pilot.size());
+        std::vector<std::vector<uint64_t>> sites(pilot.size());
+        #pragma omp parallel for num_threads(nt) schedule(dynamic, 16)
+        for (size_t i = 0; i < pilot.size(); ++i) {
+            if (varies && (i >= quals.size() || quals[i].size() != pilot[i].size())) continue;
+            AlignmentResult r = align_read_fast(pilot[i], idx, cal.sm, cal.inferred_strand, true, false);
+            apply_null_gate(pilot[i], r, idx, cal);
+            if (r.mapped) read_differences(pilot[i], r, idx.genome, state[i], seen[i].first, seen[i].second, varies ? nullptr : &sites[i]);
+        }
+        if (!varies) {
+            // Reads that begin at one place may be copies of one molecule, errors included: one stands for them all.
+            std::vector<size_t> by;
+            for (size_t i = 0; i < pilot.size(); ++i) if (!sites[i].empty()) by.push_back(i);
+            const auto first = [&](size_t i) { return std::min(sites[i].front(), sites[i].back()) >> 3; };
+            std::vector<std::string> either(pilot.size());
+            for (size_t i : by) either[i] = std::min(pilot[i], rc_dna_canon(pilot[i]));
+            std::sort(by.begin(), by.end(), [&](size_t a, size_t b) { return std::forward_as_tuple(first(a), either[a]) < std::forward_as_tuple(first(b), either[b]); });
+            std::vector<uint64_t> all;
+            for (size_t k = 0; k < by.size(); ++k) if (k == 0 || first(by[k]) != first(by[k - 1])) all.insert(all.end(), sites[by[k]].begin(), sites[by[k]].end());
+            std::sort(all.begin(), all.end());
+            SourceTest::Pileup pileup;
+            for (size_t i = 0, j = 0; i < all.size(); i = j) {
+                std::array<uint32_t, 8> have{};
+                for (j = i; j < all.size() && (all[j] >> 3) == (all[i] >> 3); ++j) have[all[j] & 7]++;
+                const uint32_t most = std::max({have[0], have[1], have[2], have[3]});
+                pileup[{have[4], most, have[0] + have[1] + have[2] + have[3] - most}] += 1.0;
+            }
+            flat_q = SourceTest::learn_error(pileup);
+            return;
+        }
+        std::array<double, 94> bases{}, differ{};
+        for (size_t i = 0; i < pilot.size(); ++i) for (size_t k = 0; k < state[i].size(); ++k) if (state[i][k] != ' ') {
+            const size_t q = size_t(std::clamp(int(uint8_t(quals[i][k])) - 33, 0, 93));
+            bases[q] += 1.0; differ[q] += state[i][k] == 'X';
+        }
+        test = std::make_shared<const SourceTest>(SourceTest::learn_excess(bases, differ));
+    }
+};
+
+
 // Principled per-base Phred error-rate + non-ACGT UMI filter:
 // Rejects any non-ACGT ('N') base in a UMI and any UMI whose mean per-base Phred error probability
 // (1/L) * sum_j 10^(-(Q_j-33)/10) >= 0.35 (rejects 100% of Q<=4 / Q=2 '#' corrupt UMIs where p >= 0.40..0.63
@@ -862,17 +1021,29 @@ static std::string file_stem(const std::string& path) {
 }
 
 // Deterministic order-free min-hash K-read reservoir (selects the exact same K sequences regardless of FASTQ read order!)
+static char* dup_cstr(const std::string& s) {
+    char* out = static_cast<char*>(std::malloc(s.size() + 1));
+    if (!out) return nullptr;
+    std::memcpy(out, s.data(), s.size() + 1);
+    return out;
+}
+
 struct MinHashPilot {
     size_t cap;
     struct Item {
         uint64_t key;
         std::string seq;
+        std::string qual = {};
+        int64_t row = -1;                                    // where it sits in an .sra archive
+        std::vector<int64_t> rows = {};                      // all .sra rows sharing this key (empty on FASTQ)
         bool operator<(const Item& o) const {
             return key < o.key;
         }
     };
     std::priority_queue<Item> pq;
-    std::unordered_set<uint64_t> seen_keys;
+    // Reads of one key are one item. Their qualities differ: the smallest string stands for them, whatever the order.
+    struct Extra { std::string qual; int64_t row; std::vector<int64_t> rows; };
+    std::unordered_map<uint64_t, Extra> seen_keys;
     explicit MinHashPilot(size_t k) : cap(k) { seen_keys.reserve(k * 2 + 16); }
 
     // Zero-allocation single-pass canonical FNV-1a hash of min(s, rc(s))
@@ -911,9 +1082,47 @@ struct MinHashPilot {
         return mix64(h);
     }
 
-    inline void consider_key(uint64_t k, const std::string& s) {
-        if (pq.size() >= cap && k >= pq.top().key) return;
-        if (!seen_keys.insert(k).second) return; // exact deduplication: no PCR duplicate can hijack pilot slots!
+    static inline int canon_seq_dir(const std::string& s) {
+        const size_t n = s.size();
+        auto norm = [](char c) -> unsigned char {
+            switch (c) {
+                case 'A': case 'a': return 'A'; case 'C': case 'c': return 'C';
+                case 'G': case 'g': return 'G'; case 'T': case 't': case 'U': case 'u': return 'T';
+                default: return 'N';
+            }
+        };
+        auto comp = [](unsigned char c) -> unsigned char {
+            return c == 'A' ? 'T' : c == 'C' ? 'G' : c == 'G' ? 'C' : c == 'T' ? 'A' : 'N';
+        };
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned char cf = norm(s[i]), cr = comp(norm(s[n - 1 - i]));
+            if (cf != cr) return (cf < cr) ? +1 : -1;
+        }
+        return 0;
+    }
+    static inline std::string canon_qual_key(const std::string& s, const std::string& q) {
+        if (q.empty()) return q;
+        const int d = canon_seq_dir(s);
+        if (d > 0) return q;
+        std::string rq(q.rbegin(), q.rend());
+        if (d < 0) return rq;
+        return (q < rq) ? q : rq;
+    }
+
+    bool wanted(uint64_t k) const { return pq.size() < cap || k <= pq.top().key; }
+    inline void consider_key(uint64_t k, const std::string& s, const std::string& q = {}, int64_t row = -1) {
+        if (!wanted(k)) return;
+        const std::string qk = canon_qual_key(s, q);
+        const auto [it, fresh] = seen_keys.try_emplace(k, Extra{qk, row, {}});
+        if (!fresh) {                                        // exact deduplication: no PCR duplicate can hijack pilot slots!
+            if (std::tie(qk, row) < std::tie(it->second.qual, it->second.row)) {
+                it->second.qual = qk;
+                it->second.row = row;
+            }
+            if (row >= 0) it->second.rows.push_back(row);
+            return;
+        }
+        if (row >= 0) it->second.rows.push_back(row);
         if (pq.size() < cap) {
             pq.push({k, s});
         } else {
@@ -923,27 +1132,37 @@ struct MinHashPilot {
         }
     }
 
-    inline void consider(const std::string& s) {
-        consider_key(canon_seq_hash(s), s);
+    inline void consider(const std::string& s, const std::string& q = {}, int64_t row = -1) {
+        consider_key(canon_seq_hash(s), s, q, row);
     }
 
-    inline void consider_mol(const std::string& cb, const std::string& umi, const std::string& s) {
-        consider_key(mol_key(cb, umi, canon_seq_hash(s)), s);
+    inline void consider_mol(const std::string& cb, const std::string& umi, const std::string& s, const std::string& q = {}, int64_t row = -1) {
+        consider_key(mol_key(cb, umi, canon_seq_hash(s)), s, q, row);
     }
 
     std::vector<Item> extract_items() {
         std::vector<Item> items; items.reserve(pq.size());
         while (!pq.empty()) { items.push_back(std::move(const_cast<Item&>(pq.top()))); pq.pop(); }
+        for (auto& it : items) { auto& e = seen_keys.at(it.key); it.qual = std::move(e.qual); if (canon_seq_dir(it.seq) < 0) std::reverse(it.qual.begin(), it.qual.end()); it.row = e.row; it.rows = std::move(e.rows); }
         std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.key < b.key; });
         return items;
     }
-    std::vector<std::string> extract() {
+    std::vector<std::string> extract(std::vector<std::string>* quals = nullptr, std::vector<int64_t>* rows = nullptr) {
         auto items = extract_items();
         std::vector<std::string> out; out.reserve(items.size());
-        for (auto& it : items) out.push_back(std::move(it.seq));
+        for (auto& it : items) { out.push_back(std::move(it.seq)); if (quals) quals->push_back(std::move(it.qual)); if (rows) rows->push_back(it.row); }
         return out;
     }
 };
+
+// Learns a linked layout from the technical reads with the smallest hashes in the library, so the order of reads in the
+// file does not matter. The layout found from the head of the file, which was checked against the mates, stays when this one has other parts.
+static void refit_linked(LinkedLayout& linked, std::vector<MinHashPilot>& samples, int nt) {
+    MinHashPilot all(LinkedLayout::PILOT);
+    for (auto& s : samples) for (const auto& it : s.extract_items()) all.consider_key(it.key, it.seq);
+    LinkedLayout again;
+    if (again.fit(all.extract(), nt) && again.parts.size() == linked.parts.size()) linked = std::move(again);
+}
 
 // Results of finished reads, so that a sequence seen before is not aligned again. With the calibration fixed, a read's
 // result depends on its sequence (and strand protocol) only; deep libraries repeat a third to a half of their sequences.
@@ -957,7 +1176,8 @@ public:
         uint8_t mapped = 0, status = 2, n_genes = 0, pad = 0;
         uint32_t genes[6] = {0, 0, 0, 0, 0, 0};
         uint8_t mask[6] = {0, 0, 0, 0, 0, 0}, weight[6] = {0, 0, 0, 0, 0, 0};
-        uint32_t tail = 0;
+        uint16_t evidence = SourceTest::Evidence{}.bits();                 // log2 odds that the read came from this genome
+        uint16_t tail = 0;
     };
     static_assert(sizeof(Result) == 48, "a cache entry is one 64-byte line");
     explicit ReadCache(int log2_entries) : bits(log2_entries), mem(log2_entries > 0 ? (size_t(8) << log2_entries) + 8 : 0) {
@@ -1262,6 +1482,22 @@ double vernier_probe_fastq_mappability(void* h, const char* fq_path, int max_rea
     } catch (...) { return -1.0; }
 }
 
+// Layout of barcodes held together by linkers, learned from newline-separated reads; an empty string when there is none.
+// Their cDNA mates, line by line, tell barcode from transcript.
+char* vernier_fit_linked(const char* reads_nl, const char* mates_nl, int n_threads) {
+    try {
+        auto lines = [](const char* p) {
+            std::vector<std::string> v;
+            while (p && *p) { const char* e = std::strchr(p, '\n'); if (!e) e = p + std::strlen(p); v.emplace_back(p, e); p = *e ? e + 1 : e; }
+            return v;
+        };
+        const std::vector<std::string> reads = lines(reads_nl), mates = lines(mates_nl);
+        LinkedLayout l;
+        const bool ok = l.fit(reads, n_threads > 0 ? n_threads : omp_get_max_threads(), nullptr, mates.size() == reads.size() ? &mates : nullptr);
+        return dup_cstr(ok ? l.dump() : std::string());
+    } catch (...) { return dup_cstr(std::string()); }
+}
+
 const char* vernier_align_fastq(
     void* h, const char* fq_path, const char* out_tsv,
     int protocol_strand, uint64_t max_reads, int n_threads
@@ -1272,25 +1508,49 @@ const char* vernier_align_fastq(
         if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2) throw std::runtime_error("VERNIER index is not loaded or built");
         int nt = (n_threads > 0) ? n_threads : omp_get_max_threads(); (void)nt;
         GzFastqReader fr(fq_path);
-        std::vector<std::tuple<std::string, std::string>> reads;
+        std::vector<std::tuple<std::string, std::string, std::string>> reads;
         std::string id, s, q;
-        MinHashPilot mhp(1000);
+        MinHashPilot mhp(1000), many(15000);
         while (fr.next_read(id, s, q)) {
-            if (s.size() >= 20) mhp.consider(s);
-            reads.emplace_back(std::move(id), std::move(s));
+            if (s.size() >= 20) { mhp.consider(s, q); many.consider(s, q); }
+            reads.emplace_back(std::move(id), std::move(s), std::move(q));
             if (max_reads > 0 && reads.size() >= max_reads) break;
         }
-        auto pilot = mhp.extract();
+        std::vector<std::string> pilot_q;
+        auto pilot = mhp.extract(&pilot_q);
         PilotCalibration cal = run_pilot_calibration(pilot, idx, static_cast<int8_t>(protocol_strand), nt);
 
         double t0 = omp_get_wtime();
+        QualityContrast contrast;
+        for (const auto& rd : reads) { contrast.see(std::get<2>(rd).data(), std::get<2>(rd).size()); if (contrast.varies) break; }
+        if (!contrast.varies) pilot = many.extract(&pilot_q);              // whether differences recur takes more reads
+        contrast.decide(pilot, pilot_q, idx, cal, nt);
         std::vector<AlignmentResult> res(reads.size());
+        std::vector<uint16_t> evidence(reads.size(), SourceTest::Evidence{}.bits());
         #pragma omp parallel for num_threads(nt) schedule(dynamic, 16)
         for (size_t i = 0; i < reads.size(); ++i) {
             const auto& seq = std::get<1>(reads[i]);
             auto r = align_read_fast(seq, idx, cal.sm, cal.inferred_strand);
             apply_null_gate(seq, r, idx, cal);
+            const std::string& ql = std::get<2>(reads[i]);
+            bool by_quality = false;
+            if (r.mapped) evidence[i] = (source_evidence(seq, ql.size() == seq.size() ? ql.data() : nullptr, contrast.flat_q, *contrast.test, r, idx, cal, cal.inferred_strand, by_quality)).bits();
             res[i] = std::move(r);
+        }
+        // The file is taken as one sample: how much of it comes from elsewhere is learned from its own reads.
+        uint64_t n_unlike = 0;
+        {
+            const uint32_t none = uint32_t(idx.gtf.genes.size());          // reads outside genes are judged as one more gene
+            auto gene_of = [&](const AlignmentResult& r) { return r.gene_hits.empty() ? none : r.gene_hits[size_t(std::max_element(r.gene_weight_q8.begin(), r.gene_weight_q8.end()) - r.gene_weight_q8.begin())]; };
+            std::map<std::pair<uint32_t, uint16_t>, double> count;
+            for (size_t i = 0; i < res.size(); ++i) if (SourceTest::Evidence::from(evidence[i]).asked()) count[{gene_of(res[i]), evidence[i]}] += 1.0;
+            std::vector<SourceTest::Seen> seen;
+            for (const auto& [k, c] : count) seen.push_back({k.first, k.second, c});
+            const std::vector<float> allele = SourceTest::learn_alleles(seen, size_t(none) + 1);
+            std::vector<std::pair<uint16_t, float>> sample;
+            for (size_t i = 0; i < res.size(); ++i) sample.push_back({evidence[i], allele[gene_of(res[i])]});
+            const double share = SourceTest::foreign_share(sample);
+            for (size_t i = 0; i < res.size(); ++i) if (!SourceTest::kept(evidence[i], sample[i].second, share)) { res[i] = AlignmentResult{}; n_unlike++; }
         }
         double elapsed = omp_get_wtime() - t0;
 
@@ -1301,17 +1561,35 @@ const char* vernier_align_fastq(
             const auto& r = res[i];
             if (r.mapped) mapped++;
             fout << std::get<0>(reads[i]) << '\t' << (r.mapped ? 1 : 0) << '\t';
-            if (!r.mapped) { fout << "*\t0\t0\t*\t0\t*\t*\t1.0\t2\n"; continue; }
+            if (!r.mapped) { fout << "*\t0\t0\t*\t0\t*\t*\t1.0\t2\t0\t*\t0\t\n"; continue; }
             fout << idx.genome.chroms[r.chrom_idx].name << '\t' << r.ref_start << '\t' << r.ref_end << '\t';
             if (r.gene_hits.empty()) fout << "*";
             else for (size_t j = 0; j < r.gene_hits.size(); ++j) { if (j) fout << ','; fout << idx.gtf.genes[r.gene_hits[j]].gene_id; }
             fout << '\t' << r.score << '\t';
             if (r.junctions.empty()) fout << "*";
             else for (size_t j = 0; j < r.junctions.size(); ++j) { if (j) fout << ','; fout << r.junctions[j].first << '-' << r.junctions[j].second; }
-            fout << '\t' << format_cigar(r.cigar) << '\t' << r.pep << '\t' << int(r.splice_status) << '\n';
+            uint64_t e_m = 0, e_mm = 0, e_io = 0, e_ib = 0, e_do = 0, e_db = 0;
+            count_cigar_errors(r.is_rc ? revcomp(std::get<1>(reads[i])) : std::get<1>(reads[i]), r, idx.genome, e_m, e_mm, e_io, e_ib, e_do, e_db);
+            fout << '\t' << format_cigar(r.cigar) << '\t' << r.pep << '\t' << int(r.splice_status) << '\t' << (e_mm + e_ib + e_db);
+            // What each read base did, in read order: = match, X mismatch, I inserted, S clipped, n not comparable.
+            const std::string& fw = std::get<1>(reads[i]);
+            const std::string qa = r.is_rc ? revcomp(fw) : fw;
+            std::string st(qa.size(), 'S');
+            size_t qp = 0; uint64_t rp = idx.genome.chroms[r.chrom_idx].offset + r.ref_start;
+            for (const auto& [len, op] : r.cigar) for (int k = 0; k < len; ++k) {
+                if (op == 'N' || op == 'D') { rp += uint64_t(op == 'N' ? len : 1); if (op == 'N') break; continue; }
+                if (qp >= st.size()) break;
+                if (op == 'I') st[qp] = 'I';
+                else if (op == 'M') { const uint8_t a = base2bit(qa[qp]), b = idx.genome.get_base_safe(rp++); st[qp] = (a > 3 || b > 3) ? 'n' : (a == b ? '=' : 'X'); }
+                ++qp;
+            }
+            if (r.is_rc) std::reverse(st.begin(), st.end());
+            fout << '\t' << st << '\t' << e_do << '\t';
+            for (size_t w = 0; w < r.gene_weight_q8.size(); ++w) fout << (w ? "," : "") << int(r.gene_weight_q8[w]);
+            fout << '\n';
         }
         std::ostringstream os;
-        os << "{\"n_reads\":" << reads.size() << ",\"n_mapped\":" << mapped
+        os << "{\"n_reads\":" << reads.size() << ",\"n_mapped\":" << mapped << ",\"n_unlike_genome\":" << n_unlike << ",\"quality_informative\":" << (contrast.varies ? "true" : "false") << ",\"quality_excess\":" << contrast.test->excess()
            << ",\"elapsed_sec\":" << elapsed << ",\"reads_per_sec\":" << (reads.size() / std::max(1e-6, elapsed))
            << ",\"inferred_strand\":" << int(cal.inferred_strand) << ",\"est_err_rate\":" << cal.est_err_rate << "}";
         vh->last_json = os.str();
@@ -1541,7 +1819,7 @@ const char* vernier_map_and_quantify_long(
             return best;
         };
 
-        struct SegRec { std::string cb, umi, cdna; bool is_internal = false; int8_t read_strand = 99; };
+        struct SegRec { std::string cb, umi, cdna; bool is_internal = false; int8_t read_strand = 99; std::string qual = {}; uint16_t evidence = SourceTest::Evidence{}.bits(); };
         auto extract_segments = [&](const std::string& s, const std::string& q, std::vector<SegRec>& dst, bool& saw_anchor) -> bool {
             bool found_any = false;
             saw_anchor = false;
@@ -1594,6 +1872,11 @@ const char* vernier_map_and_quantify_long(
                     size_t cdna_e = (next_a != std::string::npos) ? next_a : cur.size();
                     if (cdna_e > cdna_s + 30 && cb_has_valid_bases(cb) && umi_is_valid(umi, umi_q)) {
                         dst.push_back({std::move(cb), std::move(umi), cur.substr(cdna_s, cdna_e - cdna_s)});
+                        if (q.size() == cur.size()) {
+                            std::string& cq = dst.back().qual;
+                            cq = (ori == 0) ? q.substr(cdna_s, cdna_e - cdna_s) : q.substr(cur.size() - cdna_e, cdna_e - cdna_s);
+                            if (ori) std::reverse(cq.begin(), cq.end());
+                        }
                         found_any = true;
                     }
                     pos = (next_a != std::string::npos) ? next_a : cur.size();
@@ -1603,7 +1886,7 @@ const char* vernier_map_and_quantify_long(
         };
 
         // Calibrate strand & error model on EXTRACTED ORIENTED cDNA SEGMENTS when barcoded!
-        MinHashPilot mhp(400);
+        MinHashPilot mhp(1000);
         {
             uint64_t seen = 0;
             std::vector<SegRec> p_segs;
@@ -1614,17 +1897,18 @@ const char* vernier_map_and_quantify_long(
                     if (cb_len > 0 && !anchor_seq.empty()) {
                         p_segs.clear(); bool sa = false;
                         if (extract_segments(s, q, p_segs, sa)) {
-                            for (const auto& sg : p_segs) if (sg.cdna.size() >= 60) mhp.consider(sg.cdna);
+                            for (const auto& sg : p_segs) if (sg.cdna.size() >= 60) mhp.consider(sg.cdna, sg.qual);
                         }
-                    } else if (s.size() >= 60) {
-                        mhp.consider(s);
+                    } else if (s.size() >= 20) {
+                        mhp.consider(s, q);
                     }
                     if (max_reads > 0 && ++seen >= max_reads) break;
                 }
                 if (max_reads > 0 && seen >= max_reads) break;
             }
         }
-        auto pilot = mhp.extract();
+        std::vector<std::string> calibration_quals;
+        auto pilot = mhp.extract(&calibration_quals);
         PilotCalibration cal = run_pilot_calibration(pilot, idx, static_cast<int8_t>(protocol_strand), nt);
 
         double t0 = omp_get_wtime();
@@ -1633,14 +1917,19 @@ const char* vernier_map_and_quantify_long(
         MolAccumulator mol_acc, internal_acc, full_iso_acc;
         std::vector<SegRec> batch; batch.reserve(2048);
 
+        QualityContrast contrast;                            // settled from the order-free calibration reads
+        std::vector<std::string> calibration_reads = pilot;
         auto process_batch = [&]() {
             if (batch.empty()) return;
+            if (!contrast.decided) contrast.decide(calibration_reads, calibration_quals, idx, cal, nt);
             std::vector<AlignmentResult> alns(batch.size());
             #pragma omp parallel for num_threads(nt) schedule(dynamic, 4)
             for (size_t i = 0; i < batch.size(); ++i) {
                 int8_t eff_st = (batch[i].read_strand == 99) ? cal.inferred_strand : batch[i].read_strand;
-                auto r = align_read_fast(batch[i].cdna, idx, cal.sm, eff_st, false, compute_isoforms != 0);
+                auto r = align_read_fast(batch[i].cdna, idx, cal.sm, eff_st, false, compute_isoforms != 0, cal.threshold_for_len(batch[i].cdna.size()));
                 apply_null_gate(batch[i].cdna, r, idx, cal);
+                bool by_quality = false;
+                if (r.mapped) batch[i].evidence = (source_evidence(batch[i].cdna, batch[i].qual.size() == batch[i].cdna.size() ? batch[i].qual.data() : nullptr, contrast.flat_q, *contrast.test, r, idx, cal, eff_st, by_quality)).bits();
                 alns[i] = std::move(r);
             }
             std::vector<uint32_t> empty_tx;
@@ -1652,11 +1941,11 @@ const char* vernier_map_and_quantify_long(
                     if (!r.gene_hits.empty()) {
                         gene_assigned++;
                         if (is_ss3_se && batch[i].is_internal) {
-                            internal_acc.add(batch[i].cb, "", r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8);
-                            if (compute_isoforms) full_iso_acc.add(batch[i].cb, "", r.gene_hits, r.tx_hits, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8);
+                            internal_acc.add(batch[i].cb, "", r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence);
+                            if (compute_isoforms) full_iso_acc.add(batch[i].cb, "", r.gene_hits, r.tx_hits, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence);
                         } else {
-                            mol_acc.add(batch[i].cb, batch[i].umi, r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8);
-                            if (is_ss3_se && compute_isoforms) full_iso_acc.add(batch[i].cb, "", r.gene_hits, r.tx_hits, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8);
+                            mol_acc.add(batch[i].cb, batch[i].umi, r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence);
+                            if (is_ss3_se && compute_isoforms) full_iso_acc.add(batch[i].cb, "", r.gene_hits, r.tx_hits, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence);
                         }
                     }
                 }
@@ -1683,15 +1972,16 @@ const char* vernier_map_and_quantify_long(
                         std::string umi_q = (anchor_seq.size() + umi_len <= q.size()) ? q.substr(anchor_seq.size(), umi_len) : "";
                         if (umi_is_valid(umi, umi_q)) {
                             std::string trimmed = s.substr(anchor_seq.size() + static_cast<size_t>(umi_len) + term_seq.size());
-                            if (trimmed.size() >= 20) batch.push_back({cell_label, std::move(umi), std::move(trimmed), false, tag_st});
+                            const size_t trimmed_len = trimmed.size();
+                            if (trimmed_len >= 20) batch.push_back({cell_label, std::move(umi), std::move(trimmed), false, tag_st, q.size() == s.size() ? q.substr(s.size() - trimmed_len) : std::string()});
                             n_umi_reads_se++;
                         }
                     } else if (s.size() >= 20) {
-                        batch.push_back({cell_label, "", s, true, 0});
+                        batch.push_back({cell_label, "", s, true, 0, q});
                         n_internal_reads_se++;
                     }
                 } else if (s.size() >= 20) {
-                    batch.push_back({cell_label, "", s, false, 99});
+                    batch.push_back({cell_label, "", s, false, 99, q});
                 }
                 if (batch.size() >= 2048) process_batch();
                 if (max_reads > 0 && total_reads >= max_reads) { done = true; break; }
@@ -1701,10 +1991,11 @@ const char* vernier_map_and_quantify_long(
         double map_sec = omp_get_wtime() - t0;
 
         if (is_ss3_se) {
-            QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false);
-            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false);
+            QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false, gene_forms(idx.gtf));
+            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false, gene_forms(idx.gtf));
             QuantResult qr_f;
-            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true);
+            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true, gene_forms(idx.gtf));
+            for (int k = 0; k < 3; ++k) qr_u.unlike[k] += qr_i.unlike[k];
             merge_ss3_quant_results(qr_u, qr_i, compute_isoforms ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
             vh->last_qr = std::move(qr_u);
         } else {
@@ -1712,7 +2003,7 @@ const char* vernier_map_and_quantify_long(
                 mol_acc,
                 static_cast<uint32_t>(idx.gtf.genes.size()),
                 static_cast<uint32_t>(idx.gtf.transcripts.size()),
-                true, wl.empty() ? nullptr : &wl, true, nt, compute_isoforms != 0
+                true, wl.empty() ? nullptr : &wl, true, nt, compute_isoforms != 0, gene_forms(idx.gtf)
             );
         }
         vh->last_obs_blob.clear();
@@ -1720,7 +2011,7 @@ const char* vernier_map_and_quantify_long(
 
         std::ostringstream os;
         os << "{\"total_reads\":" << total_reads << ",\"total_segments\":" << total_segs
-           << ",\"mapped_segments\":" << mapped_segs << ",\"gene_assigned\":" << gene_assigned
+           << ",\"mapped_segments\":" << mapped_segs - vh->last_qr.unlike_reads() << ",\"unlike_genome\":" << vh->last_qr.unlike_reads() << ",\"quality_informative\":" << (contrast.varies ? "true" : "false") << ",\"quality_excess\":" << contrast.test->excess() << ",\"gene_assigned\":" << gene_assigned - vh->last_qr.unlike_reads()
            << ",\"unanchored_reads\":" << unanchored_reads << ",\"n_umi_reads\":" << n_umi_reads_se << ",\"n_internal_reads\":" << n_internal_reads_se
            << ",\"inferred_strand\":" << int(cal.inferred_strand) << ",\"est_err_rate\":" << cal.est_err_rate
            << ",\"elapsed_sec\":" << map_sec << ",\"quant_sec\":" << vh->last_qr.quant_sec
@@ -1792,12 +2083,6 @@ void vernier_free_cstr(char* p) {
     std::free(p);
 }
 
-static char* dup_cstr(const std::string& s) {
-    char* out = static_cast<char*>(std::malloc(s.size() + 1));
-    if (!out) return nullptr;
-    std::memcpy(out, s.data(), s.size() + 1);
-    return out;
-}
 
 // Fast native C++20 streaming windowed constant-run scanner (FASTQ / .fastq.gz / .sra).
 // Scans contiguous `block_reads` windows up to `max_reads` reads, stopping immediately as soon
@@ -2442,6 +2727,15 @@ const char* vernier_map_and_quantify_paired_ex(
         std::string stag_anc;
         int stag_l_trim = 0, stag_l_cb = 0, stag_r_trim = 0, stag_r_cb = 0, stag_umi = 0;
         bool is_stagger = false;
+        // Barcodes in several parts: "__LINKED__ <layout>" is learned again from the whole file before mapping, while
+        // "__LINKED_AS_GIVEN__ <layout>" (a saved layout, shared by the shards of one library) is used unchanged.
+        LinkedLayout linked;
+        bool is_linked = false, linked_refit = false;
+        for (const char* tag : {"__LINKED__ ", "__LINKED_AS_GIVEN__ "}) if (anchor_spec.rfind(tag, 0) == 0) {
+            if (!linked.parse(anchor_spec.substr(std::strlen(tag)))) throw std::runtime_error("Unreadable linked-barcode layout");
+            is_linked = true; linked_refit = (std::strcmp(tag, "__LINKED__ ") == 0);
+            anchor_spec.clear();
+        }
         if (!anchor_spec.empty() && !is_smartseq) {
             auto parts = split_keep_empty(anchor_spec, ':');
             if (parts.size() == 5 && parts[0] == "__SS3__") {
@@ -2491,6 +2785,7 @@ const char* vernier_map_and_quantify_paired_ex(
             uint32_t id_len, cb_len, umi_len, cdna_len;
             uint8_t is_internal = 0;
             int8_t read_strand = 99;
+            uint8_t has_qual = 0;                            // the read's qualities follow its bases
         };
         struct PairBatch {
             std::vector<char> data;
@@ -2510,6 +2805,11 @@ const char* vernier_map_and_quantify_paired_ex(
                     recs.push_back(rec);
                 }
             }
+            uint64_t append_read(const std::string& s, const std::string& q, size_t from) {
+                const uint64_t off = append(s.data() + from, s.size() - from);
+                if (q.size() == s.size()) append(q.data() + from, q.size() - from);
+                return off;
+            }
             uint64_t append(const char* p, size_t n) {
                 uint64_t off = data.size();
                 if (n > 0) {
@@ -2523,7 +2823,7 @@ const char* vernier_map_and_quantify_paired_ex(
         uint64_t total_reads = 0, mapped_reads = 0, gene_assigned = 0;
         uint64_t n_spliced = 0, n_unspliced = 0, n_ambig = 0;
         uint64_t n_umi_reads = 0, n_internal_reads = 0;
-        const bool need_tech_q = is_ss3 || (!is_smartseq && (is_stagger ? stag_umi > 0 : umi_span.second > umi_span.first));
+        const bool need_tech_q = is_ss3 || (!is_smartseq && (is_linked ? linked.ub > linked.ua : is_stagger ? stag_umi > 0 : umi_span.second > umi_span.first));
         const bool need_q1 = is_ss3 ? (ss3_tag_stream == 0) : (need_tech_q && (cb_stream == 0));
         const bool need_q2 = is_ss3 ? (ss3_tag_stream != 0) : (need_tech_q && (cb_stream != 0));
         bool umi_qual_uniform = false;
@@ -2553,7 +2853,8 @@ const char* vernier_map_and_quantify_paired_ex(
                 const std::string& t_s = (ss3_tag_stream == 0) ? s1 : s2;
                 const std::string& t_q = (ss3_tag_stream == 0) ? q1 : q2;
                 const std::string& m_s = (ss3_tag_stream == 0) ? s2 : s1;
-                if (mhp_ptr && m_s.size() >= 20) mhp_ptr->consider(m_s);
+                const std::string& m_q = (ss3_tag_stream == 0) ? q2 : q1;
+                if (mhp_ptr && m_s.size() >= 20) mhp_ptr->consider(m_s, m_q);
                 const std::string t_id = (ss3_tag_stream == 0) ? (id1 + "/1") : (id2 + "/2");
                 const std::string m_id = (ss3_tag_stream == 0) ? (id2 + "/2") : (id1 + "/1");
                 const int8_t tag_st = (protocol_strand == 0) ? 0 : ((protocol_strand == -1) ? -1 : 1);
@@ -2569,15 +2870,17 @@ const char* vernier_map_and_quantify_paired_ex(
                             uint64_t io = write_sam ? dst.append(t_id.data(), t_id.size()) : 0;
                             uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
                             uint64_t uo = dst.append(umi_tmp.data(), umi_tmp.size());
-                            uint64_t so = dst.append(t_s.data() + trim, tlen);
+                            uint64_t so = dst.append_read(t_s, t_q, trim);
                             dst.recs.push_back({io, co, uo, so, write_sam ? uint32_t(t_id.size()) : 0U, uint32_t(cur_cell_label.size()), uint32_t(umi_tmp.size()), uint32_t(tlen), 0, tag_st});
+                            dst.recs.back().has_qual = t_q.size() == t_s.size();
                         }
                         if (m_s.size() >= 20) {
                             uint64_t io = write_sam ? dst.append(m_id.data(), m_id.size()) : 0;
                             uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
                             uint64_t uo = dst.append(umi_tmp.data(), umi_tmp.size());
-                            uint64_t so = dst.append(m_s.data(), m_s.size());
+                            uint64_t so = dst.append_read(m_s, m_q, 0);
                             dst.recs.push_back({io, co, uo, so, write_sam ? uint32_t(m_id.size()) : 0U, uint32_t(cur_cell_label.size()), uint32_t(umi_tmp.size()), uint32_t(m_s.size()), 0, mate_st});
+                            dst.recs.back().has_qual = m_q.size() == m_s.size();
                         }
                         loc_umi_reads++;
                     }
@@ -2586,40 +2889,55 @@ const char* vernier_map_and_quantify_paired_ex(
                         std::string id1_1 = id1 + "/1";
                         uint64_t io = write_sam ? dst.append(id1_1.data(), id1_1.size()) : 0;
                         uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
-                        uint64_t so = dst.append(s1.data(), s1.size());
+                        uint64_t so = dst.append_read(s1, q1, 0);
                         dst.recs.push_back({io, co, 0, so, write_sam ? uint32_t(id1_1.size()) : 0U, uint32_t(cur_cell_label.size()), 0U, uint32_t(s1.size()), 1, 0});
+                        dst.recs.back().has_qual = q1.size() == s1.size();
                     }
                     if (s2.size() >= 20) {
                         std::string id2_2 = id2 + "/2";
                         uint64_t io = write_sam ? dst.append(id2_2.data(), id2_2.size()) : 0;
                         uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
-                        uint64_t so = dst.append(s2.data(), s2.size());
+                        uint64_t so = dst.append_read(s2, q2, 0);
                         dst.recs.push_back({io, co, 0, so, write_sam ? uint32_t(id2_2.size()) : 0U, uint32_t(cur_cell_label.size()), 0U, uint32_t(s2.size()), 1, 0});
+                        dst.recs.back().has_qual = q2.size() == s2.size();
                     }
                     loc_int_reads++;
                 }
             } else if (is_smartseq) {
-                if (mhp_ptr && s1.size() >= 20) mhp_ptr->consider(s1);
+                if (mhp_ptr && s1.size() >= 20) mhp_ptr->consider(s1, q1);
                 if (s1.size() >= 20) {
                     uint64_t io = write_sam ? dst.append((id1 + "/1").data(), id1.size() + 2) : 0;
                     uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
-                    uint64_t so = dst.append(s1.data(), s1.size());
+                    uint64_t so = dst.append_read(s1, q1, 0);
                     dst.recs.push_back({io, co, 0, so, write_sam ? uint32_t(id1.size() + 2) : 0U, uint32_t(cur_cell_label.size()), 0U, uint32_t(s1.size())});
+                    dst.recs.back().has_qual = q1.size() == s1.size();
                 }
                 if (s2.size() >= 20) {
                     uint64_t io = write_sam ? dst.append((id2 + "/2").data(), id2.size() + 2) : 0;
                     uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
-                    uint64_t so = dst.append(s2.data(), s2.size());
+                    uint64_t so = dst.append_read(s2, q2, 0);
                     dst.recs.push_back({io, co, 0, so, write_sam ? uint32_t(id2.size() + 2) : 0U, uint32_t(cur_cell_label.size()), 0U, uint32_t(s2.size())});
+                    dst.recs.back().has_qual = q2.size() == s2.size();
                 }
             } else {
                 const std::string& tech = (cb_stream == 0) ? s1 : s2;
                 const std::string& tech_q = (cb_stream == 0) ? q1 : q2;
                 const std::string& cdna = (cb_stream == 0) ? s2 : s1;
-                if (mhp_ptr && cdna.size() >= 20) { if (!is_smartseq) mhp_ptr->consider_mol(tech, "", cdna); else mhp_ptr->consider(cdna); }
+                const std::string& cdna_q = (cb_stream == 0) ? q2 : q1;
+                if (mhp_ptr && cdna.size() >= 20) { if (!is_smartseq) mhp_ptr->consider_mol(tech, "", cdna, cdna_q); else mhp_ptr->consider(cdna, cdna_q); }
                 cb_tmp.clear(); umi_tmp.clear(); umiq_tmp.clear();
                 bool ok_cb = true;
-                if (is_stagger) {
+                if (is_linked) {
+                    static thread_local LinkedLayout::Work lw;
+                    static thread_local std::vector<uint8_t> lbuf;
+                    int well[16], u0 = 0, u1 = 0;
+                    ok_cb = linked.decode(tech.data(), int(tech.size()), lw, lbuf, well, u0, u1);
+                    if (ok_cb) {
+                        for (size_t pi = 0; pi < linked.parts.size(); ++pi) cb_tmp += linked.parts[pi].wells[size_t(well[pi])].seq;
+                        umi_tmp.assign(tech, size_t(u0), size_t(u1 - u0));
+                        if (u1 <= int(tech_q.size())) umiq_tmp.assign(tech_q, size_t(u0), size_t(u1 - u0));
+                    }
+                } else if (is_stagger) {
                     size_t pos_a = tech.find(stag_anc);
                     if (pos_a == std::string::npos || int(pos_a) < stag_l_trim + stag_l_cb ||
                         pos_a + stag_anc.size() + stag_r_trim + stag_r_cb + stag_umi > tech.size()) ok_cb = false;
@@ -2658,8 +2976,9 @@ const char* vernier_map_and_quantify_paired_ex(
                     uint64_t io = write_sam ? dst.append(id1.data(), id1.size()) : 0;
                     uint64_t co = dst.append(cb_tmp.data(), cb_tmp.size());
                     uint64_t uo = dst.append(umi_tmp.data(), umi_tmp.size());
-                    uint64_t so = dst.append(cdna.data(), cdna.size());
+                    uint64_t so = dst.append_read(cdna, cdna_q, 0);
                     dst.recs.push_back({io, co, uo, so, write_sam ? uint32_t(id1.size()) : 0U, uint32_t(cb_tmp.size()), uint32_t(umi_tmp.size()), uint32_t(cdna.size())});
+                    dst.recs.back().has_qual = cdna_q.size() == cdna.size();
                 }
             }
         };
@@ -2680,6 +2999,7 @@ const char* vernier_map_and_quantify_paired_ex(
             uint32_t t_off, t_len;
             uint8_t status;
             float pep;
+            uint16_t evidence;
         };
         struct ThreadBatch {
             std::vector<BatchHit> hits;
@@ -2701,8 +3021,11 @@ const char* vernier_map_and_quantify_paired_ex(
         uint64_t eff_spot_start = spot_start;
         uint64_t eff_spot_end = spot_end;
 
+        QualityContrast contrast;                            // settled from the order-free calibration reads
+        std::vector<std::string> calibration_reads, calibration_quals;
         auto process_batch = [&](PairBatch& batch) {
             if (batch.empty()) return;
+            if (!contrast.decided) contrast.decide(calibration_reads, calibration_quals, idx, cal, nt);
             uint64_t bm = 0, bg = 0, bs = 0, bu = 0, ba = 0;
             const char* bdata = batch.data.data();
             const size_t nrec = batch.size();
@@ -2752,7 +3075,16 @@ const char* vernier_map_and_quantify_paired_ex(
                     if (!known[g]) {
                         r = align_seeded(seq_tmp, grp[seed_of[g]], idx, cal.sm, strand_of(g), write_sam, compute_isoforms != 0, cal.threshold_for_len(seq_tmp.size()));
                         apply_null_gate(seq_tmp, r, idx, cal);
+                        // Reads of one sequence share an answer only where their qualities cannot change it.
+                        bool shared = true;
+                        uint16_t evidence = SourceTest::Evidence{}.bits();
+                        if (r.mapped && !r.gene_hits.empty()) {
+                            bool by_quality = false;
+                            evidence = (source_evidence(seq_tmp, rec.has_qual ? bdata + rec.cdna_off + rec.cdna_len : nullptr, contrast.flat_q, *contrast.test, r, idx, cal, strand_of(g), by_quality)).bits();
+                            shared = !by_quality;
+                        }
                         o = ReadCache::Result{};
+                        o.evidence = evidence;
                         o.mapped = r.mapped ? 1 : 0;
                         gl = 0;
                         if (r.mapped) {
@@ -2764,7 +3096,7 @@ const char* vernier_map_and_quantify_paired_ex(
                             genes = r.gene_hits.data(); masks = r.gene_splice_mask.data(); weights = r.gene_weight_q8.data();
                             txs = r.tx_hits.data(); tl = static_cast<uint32_t>(r.tx_hits.size());
                         }
-                        if (read_cache.on() && gl <= 6) {
+                        if (read_cache.on() && shared && gl <= 6) {
                             o.n_genes = static_cast<uint8_t>(gl);
                             std::copy(genes, genes + gl, o.genes);
                             std::copy(masks, masks + gl, o.mask);
@@ -2817,7 +3149,7 @@ const char* vernier_map_and_quantify_paired_ex(
                             to = static_cast<uint32_t>(ar.t_buf.size());
                             ar.t_buf.insert(ar.t_buf.end(), txs, txs + tl);
                         } else tl = 0;
-                        ar.hits.push_back({static_cast<uint32_t>(i), cb_pk, umi_pk, go, gl, to, tl, o.status, o.pep});
+                        ar.hits.push_back({static_cast<uint32_t>(i), cb_pk, umi_pk, go, gl, to, tl, o.status, o.pep, o.evidence});
                     }
                 }
                 }
@@ -2839,11 +3171,11 @@ const char* vernier_map_and_quantify_paired_ex(
                         if (compute_isoforms && bh.t_len > 0) tmp_t.assign(ar.t_buf.begin() + bh.t_off, ar.t_buf.begin() + bh.t_off + bh.t_len);
                         else tmp_t.clear();
                         if (rec.is_internal) {
-                            internal_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
-                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
+                            internal_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence);
+                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence);
                         } else {
-                            mol_acc.add(cb_s, umi_s, tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
-                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
+                            mol_acc.add(cb_s, umi_s, tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence);
+                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence);
                         }
                     }
                     ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
@@ -2876,7 +3208,7 @@ const char* vernier_map_and_quantify_paired_ex(
                     uint32_t tid = (compute_isoforms && bh.t_len > 0)
                         ? mol_acc.intern_tx_eq_raw(ar.t_buf.data() + bh.t_off, bh.t_len) : UINT32_MAX;
                     uint32_t sh = mol_acc.shard_for(cb_pk);
-                    stage_shards[sh].push_back({cb_pk, umi_pk, gid, tid, uint32_t(bh.status), bh.pep});
+                    stage_shards[sh].push_back({cb_pk, umi_pk, gid, tid, PackedRec::with(bh.status, bh.evidence), bh.pep});
                 }
                 ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
                 if (write_sam && !tls_sam[t_i].empty()) { sam_out << tls_sam[t_i]; tls_sam[t_i].clear(); }
@@ -2931,7 +3263,9 @@ const char* vernier_map_and_quantify_paired_ex(
             std::vector<MinHashPilot> tls_mhp;
             tls_mhp.reserve(static_cast<size_t>(p_nt));
             for (int i = 0; i < p_nt; ++i) tls_mhp.emplace_back(1000);
-            const int sra_ulen_chk = (!is_ss3 && !is_smartseq && !is_stagger && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
+            std::vector<MinHashPilot> tls_tech;
+            if (linked_refit) for (int i = 0; i < p_nt; ++i) tls_tech.emplace_back(LinkedLayout::PILOT);
+            const int sra_ulen_chk = (!is_ss3 && !is_smartseq && !is_stagger && !is_linked && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
             const uint64_t sra_full_umi_mask = (sra_ulen_chk > 0 && sra_ulen_chk <= 64) ? ((sra_ulen_chk == 64) ? ~0ULL : ((1ULL << sra_ulen_chk) - 1ULL)) : 0ULL;
             std::vector<uint64_t> tls_umi_acgt(static_cast<size_t>(p_nt), 0ULL);
             std::vector<uint8_t> tls_umi_any(static_cast<size_t>(p_nt), 0);
@@ -2961,8 +3295,11 @@ const char* vernier_map_and_quantify_paired_ex(
                                 tls_umi_acgt[static_cast<size_t>(part)] = m_loc;
                             }
                             if (ps.size() >= 20) {
-                                if (tech_seg_p >= 0 && !dummy1.empty()) lm.consider_mol(dummy1, "", ps);
-                                else lm.consider(ps);
+                                if (tech_seg_p >= 0 && !dummy1.empty()) {
+                                    lm.consider_mol(dummy1, "", ps, {}, rid);
+                                    if (!tls_tech.empty()) tls_tech[static_cast<size_t>(part)].consider(dummy1);
+                                }
+                                else lm.consider(ps, {}, rid);
                             }
                         }
                     }
@@ -2978,8 +3315,15 @@ const char* vernier_map_and_quantify_paired_ex(
             }
             MinHashPilot mhp(1000);
             for (auto& lm : tls_mhp) {
-                for (const auto& it : lm.extract_items()) mhp.consider_key(it.key, it.seq);
+                for (const auto& it : lm.extract_items()) {
+                    if (!it.rows.empty()) {
+                        for (int64_t r_dup : it.rows) mhp.consider_key(it.key, it.seq, it.qual, r_dup);
+                    } else {
+                        mhp.consider_key(it.key, it.seq, it.qual, it.row);
+                    }
+                }
             }
+            if (!tls_tech.empty()) refit_linked(linked, tls_tech, nt);
             uint64_t sra_umi_acgt = 0ULL;
             bool sra_umi_any = false;
             for (int part = 0; part < p_nt; ++part) {
@@ -2992,7 +3336,7 @@ const char* vernier_map_and_quantify_paired_ex(
             }
             if (need_tech_q) {
                 SraCursor qcur;
-                qcur.open(sra_path, /*need_qual=*/true, /*need_meta=*/false, 1ULL << 20);
+                qcur.open(sra_path, /*need_qual=*/true, /*need_meta=*/true, 1ULL << 20);
                 uint8_t q_lo = 255, q_hi = 0; uint64_t q_cnt = 0;
                 const int tech_seg_q = need_q1 ? slay.seg0_idx : slay.seg1_idx;
                 std::string qs_tmp, qq_tmp, d1_tmp, d2_tmp;
@@ -3010,15 +3354,45 @@ const char* vernier_map_and_quantify_paired_ex(
                 umi_qual_uniform = (q_cnt >= 32 && q_lo == q_hi);
                 stream_qual_checked = true;
             }
-            auto pilot = mhp.extract();
+            auto pilot_items = mhp.extract_items();
+            std::vector<std::string> pilot;
+            pilot.reserve(pilot_items.size());
+            std::vector<std::pair<int64_t, size_t>> row_to_slot;
+            for (size_t i = 0; i < pilot_items.size(); ++i) {
+                pilot.push_back(std::move(pilot_items[i].seq));
+                if (!pilot_items[i].rows.empty()) {
+                    for (int64_t rid : pilot_items[i].rows) row_to_slot.emplace_back(rid, i);
+                } else if (pilot_items[i].row >= 0) {
+                    row_to_slot.emplace_back(pilot_items[i].row, i);
+                }
+            }
+            std::sort(row_to_slot.begin(), row_to_slot.end());
+            {   // the qualities of all copies of chosen pilot keys (exact canonical-min parity with FASTQ!)
+                SraCursor qcur;
+                qcur.open(sra_path, /*need_qual=*/true, /*need_meta=*/true, 4ULL << 20);
+                calibration_quals.assign(pilot.size(), {});
+                std::string qs, qq, none_s, none_q;
+                for (const auto& [rid, i] : row_to_slot) {
+                    if (!qcur.read_spot(rid, cdna_seg, -1, true, false, qs, qq, none_s, none_q)) continue;
+                    if (qq.size() != pilot[i].size()) continue;
+                    std::string qk = MinHashPilot::canon_qual_key(qs, qq);
+                    if (calibration_quals[i].empty() || qk < calibration_quals[i]) calibration_quals[i] = std::move(qk);
+                }
+                for (size_t i = 0; i < pilot.size(); ++i) {
+                    if (!calibration_quals[i].empty() && MinHashPilot::canon_seq_dir(pilot[i]) < 0) {
+                        std::reverse(calibration_quals[i].begin(), calibration_quals[i].end());
+                    }
+                }
+            }
             cal = run_pilot_calibration(pilot, idx, static_cast<int8_t>(protocol_strand), nt);
+            calibration_reads = pilot;
 
             t0 = omp_get_wtime();
             const std::string cell_label = file_stem(sra_path);
             const int r_nt = std::min<int>(nt, static_cast<int>(std::max<uint64_t>(1, (eff_spot_end - eff_spot_start) / 4096ULL)));
             std::vector<SraCursor> cursors(static_cast<size_t>(r_nt));
             for (int i = 0; i < r_nt; ++i) {
-                cursors[static_cast<size_t>(i)].open(sra_path, /*need_qual=*/need_tech_q, /*need_meta=*/true, 16ULL * 1024ULL * 1024ULL);
+                cursors[static_cast<size_t>(i)].open(sra_path, /*need_qual=*/slay.has_quality || need_tech_q, /*need_meta=*/true, 16ULL * 1024ULL * 1024ULL);
             }
             std::vector<PairBatch> t_batches(static_cast<size_t>(r_nt));
             for (auto& tb : t_batches) {
@@ -3049,7 +3423,7 @@ const char* vernier_map_and_quantify_paired_ex(
                         const auto& cur = cursors[static_cast<size_t>(part)];
                         for (uint64_t sp_i = lo; sp_i < hi; ++sp_i) {
                             int64_t rid = slay.first_row + static_cast<int64_t>(sp_i);
-                            if (!cur.read_spot(rid, slay.seg0_idx, slay.seg1_idx, need_q1, need_q2, s1, q1, s2, q2)) {
+                            if (!cur.read_spot(rid, slay.seg0_idx, slay.seg1_idx, slay.has_quality || need_q1, slay.has_quality || need_q2, s1, q1, s2, q2)) {
                                 throw std::runtime_error("libncbi-vdb: read failed at spot " + std::to_string(rid));
                             }
                             lread++;
@@ -3112,8 +3486,8 @@ const char* vernier_map_and_quantify_paired_ex(
                     uint8_t q_lo = 255, q_hi = 0; uint64_t q_cnt = 0;
                     while (pre.size() < 64 && (max_reads == 0 || total_reads < max_reads)) {
                         if (pairs.ready(1) == 0) break;
-                        pairs.a->load(0, write_sam, need_q1, id1, s1, q1);
-                        pairs.b->load(0, need_id2, need_q2, id2, s2, q2);
+                        pairs.a->load(0, write_sam, true, id1, s1, q1);
+                        pairs.b->load(0, need_id2, true, id2, s2, q2);
                         pairs.take(1);
                         total_reads++;
                         const std::string& tq = need_q1 ? q1 : q2;
@@ -3149,8 +3523,8 @@ const char* vernier_map_and_quantify_paired_ex(
                         uint64_t lu = 0, li = 0;
                         try {
                             for (size_t i = n * static_cast<size_t>(t) / static_cast<size_t>(T); i < n * static_cast<size_t>(t + 1) / static_cast<size_t>(T); ++i) {
-                                pairs.a->load(i, write_sam, need_q1, i1, r1, k1);
-                                pairs.b->load(i, need_id2, need_q2, i2, r2, k2);
+                                pairs.a->load(i, write_sam, true, i1, r1, k1);
+                                pairs.b->load(i, need_id2, true, i2, r2, k2);
                                 emit_pair_into(out, cell_label, i1, r1, k1, i2, r2, k2, mhp_ptr, cb_t, umi_t, umiq_t, lu, li);
                             }
                         } catch (...) {
@@ -3175,13 +3549,15 @@ const char* vernier_map_and_quantify_paired_ex(
                 const auto& cdna_paths = is_ss3 ? ((ss3_tag_stream == 0) ? r2_paths : r1_paths) : (is_smartseq ? r1_paths : ((cb_stream == 0) ? r2_paths : r1_paths));
                 const auto& tech_paths = (cb_stream == 0) ? r1_paths : r2_paths;
                 const bool use_mol_dedup = (!is_smartseq && !is_ss3 && tech_paths.size() == cdna_paths.size());
-                const int ulen_chk = (!is_stagger && use_mol_dedup && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
+                const int ulen_chk = (!is_stagger && !is_linked && use_mol_dedup && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
                 const uint64_t full_umi_mask = (ulen_chk > 0 && ulen_chk <= 64) ? ((ulen_chk == 64) ? ~0ULL : ((1ULL << ulen_chk) - 1ULL)) : 0ULL;
                 std::vector<uint64_t> tls_umi_acgt(static_cast<size_t>(nt), 0ULL);
                 std::vector<uint8_t> tls_umi_any(static_cast<size_t>(nt), 0);
                 std::vector<MinHashPilot> tls_mhp;
                 tls_mhp.reserve(static_cast<size_t>(nt));
                 for (int i = 0; i < nt; ++i) tls_mhp.emplace_back(1000);
+                std::vector<MinHashPilot> tls_tech;
+                if (linked_refit && use_mol_dedup) for (int i = 0; i < nt; ++i) tls_tech.emplace_back(LinkedLayout::PILOT);
                 uint64_t seen = 0;
                 auto sample = [&](size_t n, const Blocks& cdna, const Blocks* tech) {
                     #pragma omp parallel num_threads(nt)
@@ -3208,9 +3584,12 @@ const char* vernier_map_and_quantify_paired_ex(
                             if (s.size() < 20) continue;
                             if (tech) {
                                 if (!t_loaded) tech->load(i, false, false, id, t, q);
-                                lm.consider_mol(t, "", s);
+                                const uint64_t key = MinHashPilot::mol_key(t, "", MinHashPilot::canon_seq_hash(s));
+                                if (lm.wanted(key)) { std::string x; cdna.load(i, false, true, id, x, q); lm.consider_key(key, s, q); }
+                                if (!tls_tech.empty()) tls_tech[tid].consider(t);
                             } else {
-                                lm.consider(s);
+                                const uint64_t key = MinHashPilot::canon_seq_hash(s);
+                                if (lm.wanted(key)) { std::string x; cdna.load(i, false, true, id, x, q); lm.consider_key(key, s, q); }
                             }
                         }
                         tls_umi_acgt[tid] = loc_acgt;
@@ -3239,6 +3618,7 @@ const char* vernier_map_and_quantify_paired_ex(
                         if (max_reads > 0 && seen >= max_reads) break;
                     }
                 }
+                if (!tls_tech.empty()) refit_linked(linked, tls_tech, nt);
                 uint64_t umi_acgt_seen = 0ULL;
                 bool umi_any_seen = false;
                 for (int i = 0; i < nt; ++i) {
@@ -3249,10 +3629,12 @@ const char* vernier_map_and_quantify_paired_ex(
                     __builtin_popcountll(umi_acgt_seen) >= 4) {
                     umi_dead_mask = full_umi_mask ^ umi_acgt_seen;
                 }
-                for (auto& lm : tls_mhp) for (const auto& it : lm.extract_items()) mhp.consider_key(it.key, it.seq);
+                for (auto& lm : tls_mhp) for (const auto& it : lm.extract_items()) mhp.consider_key(it.key, it.seq, it.qual, it.row);
             }
-            auto pilot = mhp.extract();
+            calibration_quals.clear();
+            auto pilot = mhp.extract(&calibration_quals);
             cal = run_pilot_calibration(pilot, idx, static_cast<int8_t>(protocol_strand), nt);
+            calibration_reads = pilot;
 
             t0 = omp_get_wtime();
             if (!any_stream) fill_next(cur_batch, nullptr);
@@ -3328,7 +3710,7 @@ const char* vernier_map_and_quantify_paired_ex(
             os << "{\"emitted_shard\":true,\"shard_path\":\"" << json_escape(emit_shard_path) << "\""
                << ",\"index_sha256\":\"" << smeta.index_sha256 << "\""
                << ",\"spot_start\":" << smeta.spot_start << ",\"spot_end\":" << smeta.spot_end
-               << ",\"total_reads\":" << total_reads << ",\"mapped_reads\":" << mapped_reads
+               << ",\"total_reads\":" << total_reads << ",\"quality_informative\":" << (contrast.varies ? "true" : "false") << ",\"quality_excess\":" << contrast.test->excess() << ",\"mapped_reads\":" << mapped_reads
                << ",\"gene_assigned\":" << gene_assigned << ",\"n_spliced\":" << n_spliced
                << ",\"n_unspliced\":" << n_unspliced << ",\"n_ambiguous\":" << n_ambig
                << ",\"inferred_strand\":" << int(cal.inferred_strand) << ",\"est_err_rate\":" << cal.est_err_rate
@@ -3340,10 +3722,11 @@ const char* vernier_map_and_quantify_paired_ex(
 
         double intern_sec = 0.0;
         if (is_ss3) {
-            QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false);
-            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false);
+            QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false, gene_forms(idx.gtf));
+            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false, gene_forms(idx.gtf));
             QuantResult qr_f;
-            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true);
+            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true, gene_forms(idx.gtf));
+            for (int k = 0; k < 3; ++k) qr_u.unlike[k] += qr_i.unlike[k];
             merge_ss3_quant_results(qr_u, qr_i, compute_isoforms ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
             vh->last_qr = std::move(qr_u);
         } else {
@@ -3351,16 +3734,16 @@ const char* vernier_map_and_quantify_paired_ex(
                 mol_acc,
                 static_cast<uint32_t>(idx.gtf.genes.size()),
                 static_cast<uint32_t>(idx.gtf.transcripts.size()),
-                true, wl.empty() ? nullptr : &wl, true, nt, compute_isoforms != 0
+                true, wl.empty() ? nullptr : &wl, true, nt, compute_isoforms != 0, gene_forms(idx.gtf)
             );
         }
         vh->last_obs_blob.clear();
         for (const auto& s : vh->last_qr.obs_names) { vh->last_obs_blob += s; vh->last_obs_blob.push_back('\n'); }
 
         std::ostringstream os;
-        os << "{\"total_reads\":" << total_reads << ",\"mapped_reads\":" << mapped_reads
-           << ",\"gene_assigned\":" << gene_assigned << ",\"n_spliced\":" << n_spliced
-           << ",\"n_unspliced\":" << n_unspliced << ",\"n_ambiguous\":" << n_ambig
+        os << "{\"total_reads\":" << total_reads << ",\"unlike_genome\":" << vh->last_qr.unlike_reads() << ",\"quality_informative\":" << (contrast.varies ? "true" : "false") << ",\"quality_excess\":" << contrast.test->excess() << ",\"mapped_reads\":" << mapped_reads - vh->last_qr.unlike_reads()
+           << ",\"gene_assigned\":" << gene_assigned - vh->last_qr.unlike_reads() << ",\"n_spliced\":" << n_spliced - vh->last_qr.unlike[0]
+           << ",\"n_unspliced\":" << n_unspliced - vh->last_qr.unlike[1] << ",\"n_ambiguous\":" << n_ambig - vh->last_qr.unlike[2]
            << ",\"inferred_strand\":" << int(cal.inferred_strand) << ",\"est_err_rate\":" << cal.est_err_rate
            << ",\"elapsed_sec\":" << map_sec << ",\"quant_sec\":" << (vh->last_qr.quant_sec + intern_sec)
            << ",\"reads_per_sec\":" << (total_reads / std::max(1e-6, map_sec))
@@ -3412,10 +3795,11 @@ const char* vernier_merge_shards(
         }
 
         if (is_ss3) {
-            QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false);
-            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false);
+            QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false, gene_forms(idx.gtf));
+            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false, gene_forms(idx.gtf));
             QuantResult qr_f;
-            if (want_iso) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true);
+            if (want_iso) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true, gene_forms(idx.gtf));
+            for (int k = 0; k < 3; ++k) qr_u.unlike[k] += qr_i.unlike[k];
             merge_ss3_quant_results(qr_u, qr_i, want_iso ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
             vh->last_qr = std::move(qr_u);
         } else {
@@ -3423,7 +3807,7 @@ const char* vernier_merge_shards(
                 mol_acc,
                 static_cast<uint32_t>(idx.gtf.genes.size()),
                 static_cast<uint32_t>(idx.gtf.transcripts.size()),
-                true, wl.empty() ? nullptr : &wl, true, nt, want_iso
+                true, wl.empty() ? nullptr : &wl, true, nt, want_iso, gene_forms(idx.gtf)
             );
         }
         vh->last_obs_blob.clear();
@@ -3433,9 +3817,9 @@ const char* vernier_merge_shards(
         os << "{\"n_shards\":" << shard_paths.size()
            << ",\"index_sha256\":\"" << combined.index_sha256 << "\""
            << ",\"layout_json\":\"" << json_escape(combined.layout_json.empty() ? std::string("{}") : combined.layout_json) << "\""
-           << ",\"total_reads\":" << combined.total_reads << ",\"mapped_reads\":" << combined.mapped_reads
-           << ",\"gene_assigned\":" << combined.gene_assigned << ",\"n_spliced\":" << combined.n_spliced
-           << ",\"n_unspliced\":" << combined.n_unspliced << ",\"n_ambiguous\":" << combined.n_ambig
+           << ",\"total_reads\":" << combined.total_reads << ",\"mapped_reads\":" << combined.mapped_reads - vh->last_qr.unlike_reads() << ",\"unlike_genome\":" << vh->last_qr.unlike_reads()
+           << ",\"gene_assigned\":" << combined.gene_assigned - vh->last_qr.unlike_reads() << ",\"n_spliced\":" << combined.n_spliced - vh->last_qr.unlike[0]
+           << ",\"n_unspliced\":" << combined.n_unspliced - vh->last_qr.unlike[1] << ",\"n_ambiguous\":" << combined.n_ambig - vh->last_qr.unlike[2]
            << ",\"inferred_strand\":" << combined.inferred_strand
            << ",\"merge_io_sec\":" << merge_io_sec << ",\"quant_sec\":" << vh->last_qr.quant_sec
            << ",\"umi_m_eff\":" << vh->last_qr.umi_m_eff << ",\"n_oversaturated_entries\":" << vh->last_qr.n_oversaturated_entries

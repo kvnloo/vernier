@@ -905,8 +905,8 @@ def test_v030_untrimmed_novaseq_dephased_polyt_umi_pcr_dup_trim(tmp_path):
     sp_z = v.detect_chemistry([p1z, p2z])
     assert sp_z.cb_spans == [(0, 16)] and sp_z.umi_span == (16, 28) and sp_z.umi_len == 12, f"Zero-dup UMI truncated: {sp_z.to_dict()}"
 
-def test_v040_intronless_pseudogene_zero_spliced_layer_and_contig_tiebreak(tmp_path):
-    """Per-gene splice compatibility keeps intronless retro-pseudogenes at 0 spliced-layer UMIs,
+def test_intronless_pseudogene_layers_and_contig_tiebreak(tmp_path):
+    """A read lying wholly in an exon counts as spliced for that gene, intronless genes included (the velocyto convention),
     preserves exact S+U+A==X conservation, and breaks exact-score ties by contig name."""
     from vernier import ChemistrySpec
 
@@ -942,7 +942,8 @@ def test_v040_intronless_pseudogene_zero_spliced_layer_and_contig_tiebreak(tmp_p
     chem = ChemistrySpec(mode="standard_droplet", cb_stream=0, cdna_stream=1, cb_spans=[(0, 16)], umi_span=(16, 28), strand="1")
     ad = v.map_and_quantify([p1, p2], chemistry=chem)
     gp_spl = float(ad[0, "GP"].layers["spliced"].toarray().ravel()[0])
-    assert gp_spl == 0.0, f"Intronless pseudogene received {gp_spl} spliced-layer UMIs!"
+    gp_all = float(ad[0, "GP"].X.toarray().ravel()[0])
+    assert gp_all > 0 and abs(gp_spl - gp_all) < 1e-3, (gp_spl, gp_all)
     diff = ad.layers["spliced"] + ad.layers["unspliced"] + ad.layers["ambiguous"] - ad.X
     max_err = float(np.max(np.abs(diff.data))) if diff.nnz else 0.0
     assert max_err < 1e-4, f"Layer conservation failed: {max_err}"

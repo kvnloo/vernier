@@ -102,7 +102,7 @@ struct Sha256 {
 
 
 static constexpr char VERNIER_SHARD_MAGIC[8] = {'V','R','N','S','H','D','0','1'};
-static constexpr uint32_t VERNIER_SHARD_VERSION = 1;
+static constexpr uint32_t VERNIER_SHARD_VERSION = 2;
 static constexpr uint64_t VERNIER_SHARD_TRAILER = 0x56524E534844454EULL; // "VRNSHDEN"
 
 static constexpr uint32_t SHARD_FLAG_IS_SS3 = 1u << 0;
@@ -358,8 +358,8 @@ static inline uint64_t stream_merge_accumulator(
             rd_exact(fp, chunk.data(), take * sizeof(PackedRec), path, hasher);
             for (size_t k = 0; k < take; ++k) {
                 PackedRec rec = chunk[k];
-                if (rec.status > 2u) {
-                    throw std::runtime_error("Corrupt splice status (" + std::to_string(rec.status) + ") in VERNIER shard: " + path);
+                if (rec.status() > 2u) {
+                    throw std::runtime_error("Corrupt splice status (" + std::to_string(rec.status()) + ") in VERNIER shard: " + path);
                 }
                 if ((rec.cb_pk >> 63) != 0) {
                     size_t idx = static_cast<size_t>(rec.cb_pk & 0x7FFFFFFFFFFFFFFFULL);

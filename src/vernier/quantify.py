@@ -487,8 +487,9 @@ def quantify_molecules(
                         union_g.update(gt)
                     eff_g = tuple(sorted(union_g))
                 eq_tot[eff_g] += 1.0
-                if sv[0] > 0 and sv[1] == 0: eq_s[eff_g] += 1.0
-                elif sv[1] > 0 and sv[0] == 0: eq_u[eff_g] += 1.0
+                # A read inside an intron means the intron is still there, whatever the molecule's other reads show.
+                if sv[1] > 0: eq_u[eff_g] += 1.0
+                elif sv[0] > 0 and sv[2] == 0: eq_s[eff_g] += 1.0
                 else: eq_a[eff_g] += 1.0
                 if tts:
                     t_inter = set(tts[0])

@@ -1,4 +1,6 @@
 #pragma once
+#include <memory>
+#include "vernier_position.hpp"
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -278,8 +280,6 @@ static inline bool cpu_has_avx2_bmi2() {
 // Returns Dc[c_base + k] for k=0..7 using 3 log2(8) shift+max steps!
 __attribute__((target("avx2,fma")))
 static inline __m256 avx2_prefix_max_8f(__m256 v, float ge, float carry_in) {
-    alignas(32) float neg_arr[8] = {carry_in, -1e15f, -1e15f, -1e15f, -1e15f, -1e15f, -1e15f, -1e15f};
-    v = _mm256_max_ps(v, _mm256_load_ps(neg_arr));
     const __m256i vnegi = _mm256_castps_si256(_mm256_set1_ps(-1e15f));
     {
         __m256i xi = _mm256_castps_si256(v);
@@ -298,7 +298,9 @@ static inline __m256 avx2_prefix_max_8f(__m256 v, float ge, float carry_in) {
         __m256 s4 = _mm256_castsi256_ps(_mm256_permute2x128_si256(vnegi, xi, 0x21));
         v = _mm256_max_ps(v, _mm256_add_ps(s4, _mm256_set1_ps(4.0f * ge)));
     }
-    return v;
+    // What comes in from the left joins last, in one step: were it to run through the stages above, every eight cells would
+    // have to wait for the eight before them.
+    return _mm256_max_ps(v, _mm256_add_ps(_mm256_set1_ps(carry_in), _mm256_mul_ps(_mm256_set1_ps(ge), _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7))));
 }
 
 __attribute__((target("avx2,fma")))
@@ -434,7 +436,9 @@ static inline double exon_dp_score_avx2(
     const __m256 vm = _mm256_set1_ps(mm_m), vx = _mm256_set1_ps(mm_x);
     const int W = 2 * band + 1, WP = W + 2;
     const int stride = (WP + 15) & ~7;
-    alignas(32) float dp_stk[6 * 336];
+    thread_local std::vector<float> dp_buf;
+    dp_buf.resize(std::max(dp_buf.size(), 6 * size_t(stride) + 8));
+    float* const dp_stk = reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(dp_buf.data()) + 31) & ~uintptr_t(31));
     for (int t = 0; t < 6 * stride; ++t) dp_stk[t] = NEG;
     float *Mp = dp_stk, *Ip = dp_stk + stride, *Dp = dp_stk + 2 * stride;
     float *Mc = dp_stk + 3 * stride, *Ic = dp_stk + 4 * stride, *Dc = dp_stk + 5 * stride;
@@ -495,7 +499,9 @@ static inline std::tuple<double, uint8_t> exon_dp_bt_avx2(
     const __m256 vm = _mm256_set1_ps(mm_m), vx = _mm256_set1_ps(mm_x);
     const int W = 2 * band + 1, WP = W + 2;
     const int stride = (WP + 15) & ~7;
-    alignas(32) float dp_stk[6 * 336];
+    thread_local std::vector<float> dp_buf;
+    dp_buf.resize(std::max(dp_buf.size(), 6 * size_t(stride) + 8));
+    float* const dp_stk = reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(dp_buf.data()) + 31) & ~uintptr_t(31));
     for (int t = 0; t < 6 * stride; ++t) dp_stk[t] = NEG;
     float *Mp = dp_stk, *Ip = dp_stk + stride, *Dp = dp_stk + 2 * stride;
     float *Mc = dp_stk + 3 * stride, *Ic = dp_stk + 4 * stride, *Dc = dp_stk + 5 * stride;
@@ -1046,6 +1052,7 @@ struct TxRecord {
     uint64_t start = 0;
     uint64_t end = 0;
     std::vector<std::pair<uint64_t, uint64_t>> exons;
+    uint32_t before = 0, beyond = 0;                         // from `start` down, and from `end` up, to the end they share with neighbours
 };
 
 struct GTFModel {
@@ -1227,7 +1234,21 @@ struct GTFModel {
         for (uint32_t ti = 0; ti < transcripts.size(); ++ti) {
             if (transcripts[ti].gene_idx < genes.size()) g2t_txs[gcur[transcripts[ti].gene_idx]++] = ti;
         }
+
+        // Cells cut a transcript within about CLEAVAGE bases of one site, and annotated ends scatter as much. Ends that close
+        // are one end: a gene whose annotation stops a few bases short is not a better account of the reads there.
+        for (int strand : {-1, 1}) {
+            std::vector<uint64_t> lo, hi;
+            for (const auto& tr : transcripts) if (tr.strand == strand) { lo.push_back(tr.start); hi.push_back(tr.end); }
+            std::sort(lo.begin(), lo.end());
+            std::sort(hi.begin(), hi.end());
+            for (auto& tr : transcripts) if (tr.strand == strand) {
+                tr.before = uint32_t(tr.start - *std::lower_bound(lo.begin(), lo.end(), tr.start > CLEAVAGE ? tr.start - CLEAVAGE : 0));
+                tr.beyond = uint32_t(*std::prev(std::upper_bound(hi.begin(), hi.end(), tr.end + CLEAVAGE)) - tr.end);
+            }
+        }
     }
+    static constexpr uint64_t CLEAVAGE = 24;                 // span of the cut sites of one poly(A) signal
 
     void load_gtf(const std::string& gtf_path, const PackedGenome& genome) {
         gzFile gz = gzopen(gtf_path.c_str(), "rb");
@@ -1416,7 +1437,7 @@ struct GTFModel {
     }
 
     // Unified GTF-calibrated per-base Bayesian splice junction log-odds (scan-window invariant):
-    //   - Annotated edge (is_annot=true): log2_rho_annot_odds - log2(deg) + clamp(0.5 * (PWM_req - mu_PWM), -4.0, 0.5).
+    //   - Annotated edge (is_annot=true): log2_rho_annot_odds - log2(deg), whatever the splice site looks like.
     //   - De-novo edge (is_annot=false): log2(rho_novel) + 0.5 * PWM_req + (intron_logp[lb] - lb) - log2(n_shifts)
     //     where intron_logp[lb] - lb is the true per-base intron-length log-density (independent of scan_win).
     inline double score_junction_logss(
@@ -1449,10 +1470,9 @@ struct GTFModel {
         if (req_strand == 1) { raw = sp; best_strand = 1; }
         else if (req_strand == -1) { raw = sm; best_strand = -1; }
         else { raw = (sp >= sm) ? sp : sm; best_strand = (sp >= sm) ? 1 : -1; }
-        if (is_annot) {
-            double delta = raw - mean_annot_pwm_bits;
-            return log2_rho_annot_odds - log2_ss + std::clamp(0.5 * delta, -4.0, 0.5);
-        }
+        // How strong the splice site looks says how likely an unknown intron is. A known one needs no such evidence: a read
+        // across it fits its transcript exactly as well as an unspliced copy of that transcript elsewhere.
+        if (is_annot) return log2_rho_annot_odds - log2_ss;
         double per_base_logp = intron_logp[lb] - double(lb);
         return log2_rho_novel + 0.5 * raw + per_base_logp - log2_ss;
     }
@@ -1470,7 +1490,109 @@ struct GTFModel {
         return score_junction_logss(genome, d, a, best_strand, log2_ss, is_annot, req_strand, log2_rho_annot_odds, log2_rho_novel);
     }
 
+    // Does an alignment that enters intron [d, a) of a transcript show that the intron is still there? Bases that merely
+    // overhang an exon end do not when the next exon would read the same: spliced and unspliced then explain them equally.
+    static bool intron_is_seen(const PackedGenome& genome, uint64_t d, uint64_t a, uint64_t prev_exon_len, uint64_t next_exon_len,
+                               const std::vector<std::pair<uint64_t, uint64_t>>& blocks) {
+        for (const auto& [bs, be] : blocks) {
+            if (be <= d || bs >= a) continue;
+            const uint64_t lo = std::max(bs, d), hi = std::min(be, a), k = hi - lo;
+            if (bs < d && be < a && k <= next_exon_len) {            // runs off the upstream exon by k bases
+                for (uint64_t i = 0; i < k; ++i) if (genome.get_base_fast(d + i) != genome.get_base_fast(a + i)) return true;
+            } else if (bs > d && be > a && k <= prev_exon_len) {     // starts k bases before the downstream exon
+                for (uint64_t i = 1; i <= k; ++i) if (genome.get_base_fast(a - i) != genome.get_base_fast(d - i)) return true;
+            } else return true;                                     // inside the intron, or right across it
+        }
+        return false;
+    }
+
+    // Splice evidence of one alignment for one gene, read off the gene's transcripts: 0 = spliced (every best-fitting
+    // transcript has the read in its exons), 1 = unspliced (every one of them has it in a retained intron), 2 = the
+    // transcripts disagree. The best-fitting transcripts leave the fewest aligned or spliced-out bases unexplained.
+    // `places`, when asked for, receives where in each best-fitting transcript the read lies.
+    uint8_t splice_evidence(uint32_t gi, const std::vector<std::pair<uint64_t, uint64_t>>& blocks, const PackedGenome& genome,
+                            std::vector<PositionModel::Place>* places = nullptr) const {
+        if (places) places->clear();
+        const uint64_t gs = blocks.front().first, ge = blocks.back().second;
+        uint64_t best_cost = UINT64_MAX;
+        bool any_mature = false, any_retained = false;
+        for (uint32_t k = g2t_off[gi]; k < g2t_off[gi + 1]; ++k) {
+            const TxRecord& tr = transcripts[g2t_txs[k]];
+            if (tr.end <= gs || tr.start >= ge) continue;
+            const auto& ex = tr.exons;
+            uint64_t cost = 0;
+            for (const auto& [bs, be] : blocks) {                    // aligned bases beyond the transcript's ends
+                if (bs < tr.start) cost += std::min(be, tr.start) - bs;
+                if (be > tr.end) cost += be - std::max(bs, tr.end);
+            }
+            if (cost > best_cost) continue;
+            size_t xi = static_cast<size_t>(std::partition_point(ex.begin(), ex.end(), [gs](const auto& e) { return e.second <= gs; }) - ex.begin());
+            if (xi > 0) --xi;
+            bool retained = false;
+            for (size_t i = xi; i < ex.size() && ex[i].first < ge; ++i) {
+                for (size_t b = 0; b + 1 < blocks.size(); ++b) {     // exon bases the alignment splices out
+                    const uint64_t lo = std::max(blocks[b].second, ex[i].first), hi = std::min(blocks[b + 1].first, ex[i].second);
+                    if (hi > lo) cost += hi - lo;
+                }
+                if (i + 1 == ex.size()) break;
+                const uint64_t d = ex[i].second, a = ex[i + 1].first;
+                if (d >= ge || a <= gs || a <= d) continue;
+                uint64_t in = 0;
+                for (const auto& [bs, be] : blocks) if (be > d && bs < a) in += std::min(be, a) - std::max(bs, d);
+                if (in == 0) continue;
+                bool cut = false;                                    // a splice removes one of this intron's two ends
+                for (size_t b = 0; b + 1 < blocks.size(); ++b) {
+                    const uint64_t js = blocks[b].second, je = blocks[b + 1].first;
+                    if (js < a && je > d && (js <= d || je >= a)) { cut = true; break; }
+                }
+                if (cut) cost += in;
+                else if (!retained) retained = intron_is_seen(genome, d, a, ex[i].second - ex[i].first, ex[i + 1].second - ex[i + 1].first, blocks);
+            }
+            if (cost > best_cost) continue;
+            if (cost < best_cost) { best_cost = cost; any_mature = any_retained = false; if (places) places->clear(); }
+            (retained ? any_retained : any_mature) = true;
+            if (places) {
+                PositionModel::Place p{0, 0, 0, retained};
+                if (retained) { p.length = tr.end - tr.start; p.before = gs > tr.start ? gs - tr.start : 0; p.after = tr.end > ge ? tr.end - ge : 0; }
+                else for (const auto& [es, ee] : ex) {
+                    p.length += ee - es;
+                    if (es < gs) p.before += std::min(ee, gs) - es;
+                    if (ee > ge) p.after += ee - std::max(es, ge);
+                }
+                p.before += tr.before; p.after += tr.beyond; p.length += tr.before + tr.beyond;
+                if (tr.strand < 0) std::swap(p.before, p.after);
+                places->push_back(p);
+            }
+        }
+        if (any_mature == any_retained) return 2;
+        return any_mature ? 0 : 1;
+    }
+
+    // How often a molecule of gene gi is read at this place, by the transcript that suits the read best: how many further
+    // transcripts happen to be annotated says nothing about the gene.
+    double place_density(uint32_t gi, const std::vector<std::pair<uint64_t, uint64_t>>& blocks, const PackedGenome& genome, const PositionModel& model) const {
+        thread_local std::vector<PositionModel::Place> places;
+        splice_evidence(gi, blocks, genome, &places);
+        double best = 0.0;
+        for (const auto& p : places) best = std::max(best, model.density(p));
+        return best;
+    }
+
+    // Genes that reach into [gs, ge), on one strand or on either (0).
+    void genes_over(uint64_t gs, uint64_t ge, int8_t strand, std::vector<uint32_t>& out) const {
+        out.clear();
+        if (bin_off.size() < 2 || ge <= gs) return;
+        for (size_t b = size_t(gs >> BIN_SHIFT), e = std::min(bin_off.size() - 2, size_t(ge >> BIN_SHIFT)); b <= e; ++b)
+            for (uint32_t k = bin_off[b]; k < bin_off[b + 1]; ++k) {
+                const auto& g = genes[bin_genes[k]];
+                if (g.end > gs && g.start < ge && (strand == 0 || g.strand == strand)) out.push_back(bin_genes[k]);
+            }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+    }
+
     void annotate_alignment(
+        const PackedGenome& genome,
         const std::vector<std::pair<uint64_t, uint64_t>>& ref_blocks,
         bool is_rc,
         int8_t protocol_strand,
@@ -1509,7 +1631,7 @@ struct GTFModel {
 
         bool has_junc = (ref_blocks.size() > 1);
         uint64_t best_ex_ov = 0, best_tot_ov = 0;
-        struct GScore { uint32_t gi; uint64_t ex_ov; uint64_t in_ov; uint8_t status; };
+        struct GScore { uint32_t gi; uint64_t ex_ov; uint64_t in_ov; };
         thread_local std::vector<GScore> gsc;
         gsc.clear();
         for (uint32_t gi : cand_genes) {
@@ -1526,26 +1648,17 @@ struct GTFModel {
             }
             if (tot_ov == 0) continue;
             uint64_t in_ov = tot_ov - ex_ov;
-            uint8_t st = 2;
-            if (has_junc && in_ov <= 10) st = 0;
-            else if (in_ov >= 10) st = 1;
-            else st = 2;
             best_ex_ov = std::max(best_ex_ov, ex_ov);
             best_tot_ov = std::max(best_tot_ov, tot_ov);
-            gsc.push_back({gi, ex_ov, in_ov, st});
+            gsc.push_back({gi, ex_ov, in_ov});
         }
         for (const auto& x : gsc) {
-            if (best_ex_ov >= 15) {
-                if (x.ex_ov + 5 >= best_ex_ov) {
-                    gene_hits.push_back(x.gi);
-                    if (gene_status_out) gene_status_out->push_back(x.status);
-                    splice_status = std::min(splice_status, x.status);
-                }
-            } else if (x.ex_ov + x.in_ov + 5 >= best_tot_ov) {
-                gene_hits.push_back(x.gi);
-                if (gene_status_out) gene_status_out->push_back(x.status);
-                splice_status = std::min(splice_status, x.status);
-            }
+            const bool keep = (best_ex_ov >= 15) ? (x.ex_ov + 5 >= best_ex_ov) : (x.ex_ov + x.in_ov + 5 >= best_tot_ov);
+            if (!keep) continue;
+            const uint8_t st = splice_evidence(x.gi, ref_blocks, genome);
+            gene_hits.push_back(x.gi);
+            if (gene_status_out) gene_status_out->push_back(st);
+            splice_status = std::min(splice_status, st);
         }
         if (want_tx) for (uint32_t gi : gene_hits) {
             if (!has_junc && g2t_off[gi + 1] == g2t_off[gi] + 1) {
@@ -1702,6 +1815,7 @@ struct AlignmentResult {
     double pep = 1.0;
     uint8_t splice_status = 2;
     int8_t splice_strand = 0;
+    bool gapped = false;                   // insertions or deletions inside the aligned part
     std::vector<std::pair<uint64_t, uint64_t>> ref_blocks;
     std::vector<std::pair<uint64_t, uint64_t>> junctions;
     std::vector<std::pair<int, char>> cigar;
@@ -1711,12 +1825,13 @@ struct AlignmentResult {
     std::vector<uint32_t> tx_hits;
     void reset() { // back to the default state, keeping buffers
         mapped = false; is_rc = false; chrom_idx = 0; ref_start = 0; ref_end = 0; lead_soft_clip = 0; trail_soft_clip = 0;
-        score = -1e9; second_score = -1e9; pep = 1.0; splice_status = 2; splice_strand = 0;
+        score = -1e9; second_score = -1e9; pep = 1.0; splice_status = 2; splice_strand = 0; gapped = false;
         ref_blocks.clear(); junctions.clear(); cigar.clear(); gene_hits.clear(); gene_splice_mask.clear(); gene_weight_q8.clear(); tx_hits.clear();
     }
 };
 
 struct ScoringModel {
+    std::shared_ptr<const PositionModel> position;           // where in a transcript this library's reads fall, once learned
     double match = 2.0;
     double mismatch = -4.5;
     double gap_open = -5.5;
@@ -1835,6 +1950,15 @@ public:
     ArrayView<uint32_t> l2_off;
     ArrayView<uint64_t> l2_vals;
 
+    // Seeds too frequent to list: every posting is kept, ordered by the genome that follows it (read in the seed's
+    // canonical direction), so the copies that agree longest with a read are found by bisection.
+    ArrayView<uint64_t> hv_keys;     // canonical k-mers, ascending
+    ArrayView<uint64_t> hv_off;
+    ArrayView<uint32_t> hv_pos32;
+    ArrayView<uint64_t> hv_pos64;
+    static constexpr uint32_t MAX_COPIES = 256;   // more equally good places than this are not listed
+    static constexpr uint32_t HV_BLOCKS = 8;      // 32-base blocks of context that are ordered
+
     // Compact O(1)-bucketed Annotated Exon-Exon Junction Syncmers (~0.8% of GRCh38 index)
     uint32_t junc_bkt_mask = 0;
     ArrayView<uint32_t> junc_bkt;
@@ -1867,6 +1991,7 @@ public:
         l2_keys.clear();
         l2_off.clear();
         l2_vals.clear();
+        hv_keys.clear(); hv_off.clear(); hv_pos32.clear(); hv_pos64.clear();
         junc_bkt.clear(); junc_keys.clear(); junc_off.clear(); junc_vals.clear(); junc_bkt_mask = 0;
         if (mmap_base != nullptr && mmap_base != MAP_FAILED) {
             munmap(mmap_base, mmap_size);
@@ -2172,6 +2297,8 @@ public:
             hfp = std::fopen(heavy_path.c_str(), "wb");
             if (!hfp) throw std::runtime_error("Cannot open heavy repeat temp file");
             uint32_t key_cur = 0, post_cur = 0;
+            std::vector<uint64_t> hk, ho, hp64;           // frequent seeds in build order: k-mer, first posting, postings
+            std::vector<uint32_t> hp32;
 
             for (uint32_t sh = 0; sh < N_SHARDS; ++sh) {
                 struct stat st_b{}; stat(shard_paths[sh].c_str(), &st_b);
@@ -2222,7 +2349,10 @@ public:
                             while (cg1 < sv.size() && canon_kmer(sv[cg1].km) == ck) ++cg1;
                             uint32_t cnt_tot = static_cast<uint32_t>(cg1 - cg0);
                             uint32_t bkt = (static_cast<uint32_t>(mix64(ck)) & bkt_mask) - bkt_base;
-                            if (cnt_tot <= 256) {
+                            if (cnt_tot > MAX_COPIES) {
+                                hk.push_back(ck); ho.push_back(use_64bit_pos ? hp64.size() : hp32.size());
+                                for (size_t p = cg0; p < cg1; ++p) { if (use_64bit_pos) hp64.push_back(sv[p].pos); else hp32.push_back(static_cast<uint32_t>(sv[p].pos)); }
+                            } else {
                                 for (size_t i = cg0; i < cg1; ) {
                                     size_t j = i + 1;
                                     while (j < cg1 && sv[j].km == sv[i].km) ++j;
@@ -2275,6 +2405,8 @@ public:
             bucket_start.owned[n_bkts] = key_cur;
             post_off.owned.push_back(post_cur);
             if (hfp) { if (std::fclose(hfp) != 0) throw std::runtime_error("Failed closing heavy temp file"); hfp = nullptr; }
+            ho.push_back(use_64bit_pos ? hp64.size() : hp32.size());
+            build_frequent(hk, ho, hp32, hp64, nt);
 
             // Build flat CSR Level-2 paired-syncmer table from temp heavy file
             l2_keys.owned.clear(); l2_off.owned.clear(); l2_vals.owned.clear();
@@ -2347,6 +2479,54 @@ public:
             cleanup_shards();
             throw;
         }
+    }
+
+    // Bases of the genome that follow a frequent seed's posting, 32 at a time, first base in the top bits. A posting on the
+    // other strand is read leftwards, complemented.
+    static inline uint64_t reverse_bases(uint64_t w) {
+        w = __builtin_bswap64(w);
+        w = ((w >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((w & 0x0F0F0F0F0F0F0F0FULL) << 4);
+        return ((w >> 2) & 0x3333333333333333ULL) | ((w & 0x3333333333333333ULL) << 2);
+    }
+    inline uint64_t context(uint64_t pos, bool rev, uint32_t block) const {
+        if (!rev) { const uint64_t a = pos + uint64_t(k) + 32ULL * block; return a < genome.total_len ? reverse_bases(genome.get_word32_lsb(a)) : 0ULL; }
+        const uint64_t e = 32ULL * (uint64_t(block) + 1ULL);
+        return pos >= e ? ~genome.get_word32_lsb(pos - e) : 0ULL;
+    }
+    inline uint64_t hv_posting(uint64_t i) const { return use_64bit_pos ? hv_pos64[i] : uint64_t(hv_pos32[i]); }
+
+    void build_frequent(const std::vector<uint64_t>& hk, const std::vector<uint64_t>& ho, std::vector<uint32_t>& hp32, std::vector<uint64_t>& hp64, int nt) {
+        (void)nt;
+        const size_t n = hk.size();
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return hk[a] < hk[b]; });
+        hv_keys.owned.resize(n); hv_off.owned.assign(n + 1, 0);
+        for (size_t i = 0; i < n; ++i) { hv_keys.owned[i] = hk[order[i]]; hv_off.owned[i + 1] = hv_off.owned[i] + (ho[order[i] + 1] - ho[order[i]]); }
+        hv_pos32.owned.clear(); hv_pos64.owned.clear();
+        if (use_64bit_pos) hv_pos64.owned.resize(hv_off.owned[n]); else hv_pos32.owned.resize(hv_off.owned[n]);
+        #pragma omp parallel num_threads(nt)
+        {
+            struct Rec { uint64_t first, pos; bool rev; };
+            std::vector<Rec> v;
+            #pragma omp for schedule(dynamic, 16)
+            for (size_t i = 0; i < n; ++i) {
+                v.clear();
+                for (uint64_t p = ho[order[i]]; p < ho[order[i] + 1]; ++p) {
+                    const uint64_t pos = use_64bit_pos ? hp64[p] : uint64_t(hp32[p]);
+                    const bool rev = genome.get_kmer(pos, k) != hk[order[i]];
+                    v.push_back({context(pos, rev, 0), pos, rev});
+                }
+                std::sort(v.begin(), v.end(), [&](const Rec& a, const Rec& b) {
+                    if (a.first != b.first) return a.first < b.first;
+                    for (uint32_t j = 1; j < HV_BLOCKS; ++j) { const uint64_t x = context(a.pos, a.rev, j), y = context(b.pos, b.rev, j); if (x != y) return x < y; }
+                    return a.pos < b.pos;
+                });
+                for (size_t j = 0; j < v.size(); ++j) { if (use_64bit_pos) hv_pos64.owned[hv_off.owned[i] + j] = v[j].pos; else hv_pos32.owned[hv_off.owned[i] + j] = static_cast<uint32_t>(v[j].pos); }
+            }
+        }
+        hp32 = {}; hp64 = {};
+        hv_keys.bind_owned(); hv_off.bind_owned(); hv_pos32.bind_owned(); hv_pos64.bind_owned();
     }
 
     void build_junction_syncmers() {
@@ -2447,7 +2627,7 @@ public:
     void save(const std::string& path) const {
         std::ofstream os(path, std::ios::binary);
         if (!os) throw std::runtime_error("Cannot open index for write: " + path);
-        uint32_t magic = 0x56455235U; // "VER5"
+        uint32_t magic = 0x56455236U; // "VER6"
         uint8_t flags = use_64bit_pos ? 1 : 0;
         os.write(reinterpret_cast<const char*>(&magic), 4);
         os.write(reinterpret_cast<const char*>(&k), 4);
@@ -2479,12 +2659,13 @@ public:
         // GTF metadata
         gtf.write_bin(os);
 
-        // Record sizes of all 12 aligned zero-copy mmap arrays
-        uint64_t sizes[12] = {
+        // Record sizes of all 15 aligned zero-copy mmap arrays
+        uint64_t sizes[15] = {
             genome.bits.size(), bucket_start.size(), fp_arr.size(), post_off.size(),
             use_64bit_pos ? postings64.size() : postings32.size(),
             l2_keys.size(), l2_off.size(), l2_vals.size(),
-            junc_bkt.size(), junc_keys.size(), junc_off.size(), junc_vals.size()
+            junc_bkt.size(), junc_keys.size(), junc_off.size(), junc_vals.size(),
+            hv_keys.size(), hv_off.size(), use_64bit_pos ? hv_pos64.size() : hv_pos32.size()
         };
         os.write(reinterpret_cast<const char*>(sizes), sizeof(sizes));
 
@@ -2513,6 +2694,9 @@ public:
         write_arr(junc_keys);
         write_arr(junc_off);
         write_arr(junc_vals);
+        write_arr(hv_keys);
+        write_arr(hv_off);
+        if (use_64bit_pos) write_arr(hv_pos64); else write_arr(hv_pos32);
 
         uint32_t trailer = 0x56455245U; // "VERE"
         os.write(reinterpret_cast<const char*>(&trailer), 4);
@@ -2565,13 +2749,13 @@ public:
         {
             uint32_t hdr_magic = 0;
             std::memcpy(&hdr_magic, base, 4);
-            if (hdr_magic == 0x56455234U || hdr_magic == 0x56455233U) {
+            if (hdr_magic >= 0x56455233U && hdr_magic <= 0x56455235U) {
                 unmap_backing();
-                throw std::runtime_error("Incompatible VERNIER index format (VER3/VER4 from <= v0.5.1); v0.5.2 requires a VER5 index -- rebuild with 'vernier index'");
+                throw std::runtime_error("Incompatible VERNIER index format (VER3 to VER5, from an earlier release); this version requires a VER6 index -- rebuild with 'vernier index'");
             }
-            if (hdr_magic != 0x56455235U) {
+            if (hdr_magic != 0x56455236U) {
                 unmap_backing();
-                throw std::runtime_error("Invalid or unsupported VERNIER index magic (expected VER5)");
+                throw std::runtime_error("Invalid or unsupported VERNIER index magic (expected VER6)");
             }
         }
         // Verify trailing 8-byte FNV-1a checksum & "VERE" trailer (rejects 100% of truncated or bit-flipped files!)
@@ -2596,12 +2780,12 @@ public:
         if (!is.read(reinterpret_cast<char*>(&magic), 4)) {
             unmap_backing(); throw std::runtime_error("Invalid or truncated VERNIER index header");
         }
-        if (magic == 0x56455234U || magic == 0x56455233U) {
+        if (magic >= 0x56455233U && magic <= 0x56455235U) {
             unmap_backing();
-            throw std::runtime_error("Incompatible VERNIER index format (VER3/VER4 from <= v0.5.1); v0.5.2 requires a VER5 index -- rebuild with 'vernier index'");
+            throw std::runtime_error("Incompatible VERNIER index format (VER3 to VER5, from an earlier release); this version requires a VER6 index -- rebuild with 'vernier index'");
         }
-        if (magic != 0x56455235U) {
-            unmap_backing(); throw std::runtime_error("Invalid or unsupported VERNIER index magic (expected VER5)");
+        if (magic != 0x56455236U) {
+            unmap_backing(); throw std::runtime_error("Invalid or unsupported VERNIER index magic (expected VER6)");
         }
         const bool is_ver4 = true;
         is_syncmer_only = true;
@@ -2656,8 +2840,8 @@ public:
             throw;
         }
 
-        uint64_t sizes[12] = {0};
-        size_t n_arr = is_ver4 ? 12 : 8;
+        uint64_t sizes[15] = {0};
+        size_t n_arr = is_ver4 ? 15 : 8;
         if (!is.read(reinterpret_cast<char*>(sizes), n_arr * sizeof(uint64_t))) { unmap_backing(); throw std::runtime_error("Truncated array sizes"); }
         size_t off = static_cast<size_t>(is.tellg());
         is.close();
@@ -2686,6 +2870,12 @@ public:
             bind_t(junc_keys, sizes[9]);
             bind_t(junc_off, sizes[10]);
             bind_t(junc_vals, sizes[11]);
+            bind_t(hv_keys, sizes[12]);
+            bind_t(hv_off, sizes[13]);
+            if (use_64bit_pos) { hv_pos32.clear(); bind_t(hv_pos64, sizes[14]); } else { hv_pos64.clear(); bind_t(hv_pos32, sizes[14]); }
+            if (hv_off.size() != hv_keys.size() + 1 || hv_off[hv_off.size() - 1] != sizes[14]) {
+                unmap_backing(); throw std::runtime_error("Corrupt VERNIER frequent-seed dimensions");
+            }
             if (junc_bkt.size() >= 2 && (junc_bkt.size() != size_t(junc_bkt_mask) + 2 ||
                 junc_off.size() != junc_keys.size() + 1 ||
                 junc_bkt[junc_bkt.size() - 1] > junc_keys.size() ||
@@ -3250,11 +3440,81 @@ public:
         }
     }
 
+    // Places that agree longest with the read from each frequent seed on. Not needed when an ordinary seed already matches
+    // the read from end to end: every other perfect place holds that seed too and is listed with it.
+    void add_frequent_anchors(const ReadSeeds& rs, uint32_t L, AnchorWork work[2]) const {
+        if (hv_keys.empty()) return;
+        for (int d = 0; d < 2; ++d) for (const Anchor& a : work[d].out) if (a.len == L) return;
+        const double log2G = std::log2(double(genome.total_len));
+        struct Seen { int64_t diag; uint32_t q0, q1; };
+        thread_local std::vector<Seen> seen[2];
+        seen[0].clear(); seen[1].clear();
+        uint64_t want[HV_BLOCKS];
+        for (int d = 0; d < 2; ++d) for (const auto& [qp, km] : rs.syncs[d]) {
+            if (km != canon_kmer(km)) continue;                 // its mirror image is met on the other strand of the read
+            const uint64_t* it = std::lower_bound(hv_keys.data(), hv_keys.data() + hv_keys.size(), km);
+            if (it == hv_keys.data() + hv_keys.size() || *it != km) continue;
+            const size_t ki = static_cast<size_t>(it - hv_keys.data());
+            const uint64_t g0 = hv_off[ki], g1 = hv_off[ki + 1];
+            const uint8_t* q = rs.qbuf[d].data() + qp + k;
+            uint32_t m = 0; const uint32_t room = std::min<uint32_t>(L - qp - uint32_t(k), 32U * HV_BLOCKS);
+            std::fill(want, want + HV_BLOCKS, 0ULL);
+            for (; m < room && q[m] < 4; ++m) want[m >> 5] |= uint64_t(q[m]) << (62U - 2U * (m & 31U));
+            // Agreement of posting i with the read, up to n bases, and which way it differs after that.
+            auto agree = [&](uint64_t i, uint32_t n, int& side) -> uint32_t {
+                const uint64_t pos = hv_posting(i);
+                const bool rev = genome.get_kmer(pos, k) != km;
+                side = 0;
+                for (uint32_t b = 0; b * 32U < n; ++b) {
+                    const uint64_t g = context(pos, rev, b), x = g ^ want[b];
+                    const uint32_t same = b * 32U + (x ? uint32_t(__builtin_clzll(x)) >> 1 : 32U);
+                    if (same >= n) return n;
+                    if (x) { side = g < want[b] ? -1 : 1; return same; }
+                }
+                return n;
+            };
+            int side = 0;
+            uint64_t lo = g0, hi = g1;
+            uint32_t best = 0;
+            while (lo < hi) { const uint64_t mid = lo + (hi - lo) / 2; best = std::max(best, agree(mid, m, side)); if (side < 0) lo = mid + 1; else hi = mid; }
+            // The longest agreement is at the insertion point or just before it, and all postings sharing it are neighbours.
+            if (lo < g1) best = std::max(best, agree(lo, m, side));
+            if (lo > g0) best = std::max(best, agree(lo - 1, m, side));
+            uint64_t a = lo, b = lo;
+            while (a > g0 && b - a <= MAX_COPIES && agree(a - 1, best, side) == best) --a;
+            while (b < g1 && b - a <= MAX_COPIES && agree(b, best, side) == best) ++b;
+            if (b - a > MAX_COPIES || b == a) continue;
+            const float w = static_cast<float>(std::max(0.5, log2G - std::log2(double(b - a))));
+            const uint32_t len = uint32_t(k) + best;
+            for (uint64_t i = a; i < b; ++i) {
+                const uint64_t pos = hv_posting(i);
+                const bool rev = genome.get_kmer(pos, k) != km;
+                const int out_dir = rev ? 1 - d : d;
+                const uint32_t q0 = rev ? L - (qp + len) : qp;
+                const uint64_t r0 = rev ? pos - best : pos;
+                uint64_t loc = 0; const uint32_t cid = genome.global_to_chrom(pos, loc);
+                const uint64_t c_lo = genome.chroms[cid].offset, c_hi = c_lo + genome.chroms[cid].length;
+                if ((rev && pos < c_lo + best) || r0 + len > c_hi || genome.has_n(r0, len)) continue;
+                const int64_t diag = int64_t(r0) - int64_t(q0);
+                bool dup = false;
+                for (const Seen& x : seen[out_dir]) if (x.diag == diag && x.q0 <= q0 && x.q1 >= q0 + len) { dup = true; break; }
+                if (dup) continue;
+                seen[out_dir].push_back({diag, q0, q0 + len});
+                AnchorWork& wk = work[out_dir];
+                wk.out.push_back({q0, r0, uint16_t(len), w});
+                const double wa = 1.0 + 0.12 * double(w);
+                wk.best_single = std::max(wk.best_single, double(len) * wa); wk.top_w = std::max(wk.top_w, wa);
+                wk.bases += uint64_t(len) + 2U; wk.n_gen += 1;
+            }
+        }
+    }
+
     size_t mem_bytes() const {
         return genome.mem_bytes() + gtf.mem_bytes() +
                bucket_start.size() * 4 + fp_arr.size() + post_off.size() * 4 +
                (use_64bit_pos ? postings64.size() * 8 : postings32.size() * 4) +
                l2_keys.size() * 8 + l2_off.size() * 4 + l2_vals.size() * 8 +
+               hv_keys.size() * 8 + hv_off.size() * 8 + hv_pos32.size() * 4 + hv_pos64.size() * 8 +
                junc_bkt.size() * 4 + junc_keys.size() * 8 + junc_off.size() * 4 + junc_vals.size() * 8;
     }
 };
@@ -3688,7 +3948,7 @@ static inline double align_exon_block(
 ) {
     int ql = int(q1 - q0), rl = int(r1 - r0);
     if (ql <= 0 || rl <= 0) return 0.0;
-    if (std::abs(rl - ql) > 160) {
+    if (std::max(ql, rl) > 4096 && std::min(ql, rl) < 2) {   // nothing to divide
         int mn = std::min(ql, rl);
         if (mn > 0) { if (!cigar_out.empty() && cigar_out.back().second == 'M') cigar_out.back().first += mn; else cigar_out.push_back({mn, 'M'}); }
         if (ql > mn) { if (!cigar_out.empty() && cigar_out.back().second == 'I') cigar_out.back().first += (ql - mn); else cigar_out.push_back({ql - mn, 'I'}); }
@@ -3730,17 +3990,7 @@ static inline double align_exon_block(
         }
     }
     int diff = std::abs(rl - ql);
-    int band = std::clamp(diff + std::max(14, ql / 8), 14, 160);
-    if (std::abs(rl - ql) > band) {
-        int m_len = std::min(ql, rl);
-        if (m_len > 0) {
-            if (!cigar_out.empty() && cigar_out.back().second == 'M') cigar_out.back().first += m_len;
-            else cigar_out.push_back({m_len, 'M'});
-        }
-        if (ql > rl) cigar_out.push_back({ql - rl, 'I'});
-        else if (rl > ql) cigar_out.push_back({rl - ql, 'D'});
-        return -10.0 * ql;
-    }
+    const int band = diff + std::clamp(ql / 8, 14, 160);     // the net shift, and room to wander around it
     // Pre-extract query & reference bases into flat buffers to avoid per-cell packed-genome lookups
     uint8_t qb_stk[512], rb_stk[512];
     thread_local std::vector<uint8_t> qb_vec, rb_vec;
@@ -3783,7 +4033,9 @@ static inline double align_exon_block(
     } else
 #endif
     {
-    double dp_stk[6 * 323];
+    thread_local std::vector<double> dp_buf;
+    dp_buf.resize(std::max(dp_buf.size(), 6 * size_t(WP)));
+    double* const dp_stk = dp_buf.data();
     for (int t = 0; t < 6 * WP; ++t) dp_stk[t] = NEG;
     double* Mp = dp_stk;
     double* Ip = dp_stk + WP;
@@ -3873,7 +4125,7 @@ static inline double align_exon_block_score(
 ) {
     int ql = int(q1 - q0), rl = int(r1 - r0);
     if (ql <= 0 || rl <= 0) return 0.0;
-    if (std::abs(rl - ql) > 160) {
+    if (std::max(ql, rl) > 4096 && std::min(ql, rl) < 2) {   // nothing to divide
         int mn = std::min(ql, rl);
         return double(mn) * sm.match * 0.5 - double(std::abs(rl - ql)) * std::abs(sm.gap_ext);
     }
@@ -3935,8 +4187,7 @@ static inline double align_exon_block_score(
         if (rl & 1) rarr[rl / 2] = rc_b(rarr[rl / 2]);
     }
     int diff = std::abs(rl - ql);
-    int band = std::clamp(diff + std::max(14, ql / 8), 14, 160);
-    if (diff > band) return -10.0 * ql;
+    const int band = diff + std::clamp(ql / 8, 14, 160);     // the net shift, and room to wander around it
 #if VERNIER_HAS_X86_SIMD
     if (cpu_has_avx2_fma()) {
         return keep(exon_dp_score_avx2(ql, rl, band, qarr, rarr, sm.gap_open, sm.gap_ext, sm.match, sm.mismatch));
@@ -3944,7 +4195,9 @@ static inline double align_exon_block_score(
 #endif
     const double NEG = -1e15;
     const int W = 2 * band + 1, WP = W + 2;
-    double dp_stk[6 * 323];
+    thread_local std::vector<double> dp_buf;
+    dp_buf.resize(std::max(dp_buf.size(), 6 * size_t(WP)));
+    double* const dp_stk = dp_buf.data();
     for (int t = 0; t < 6 * WP; ++t) dp_stk[t] = NEG;
     double *Mp = dp_stk, *Ip = dp_stk + WP, *Dp = dp_stk + 2 * WP;
     double *Mc = dp_stk + 3 * WP, *Ic = dp_stk + 4 * WP, *Dc = dp_stk + 5 * WP;
@@ -4397,6 +4650,7 @@ static inline void refine_chain_splice(
             : align_exon_block_score(q, 0, qlen, genome, b.r0, b.r1, sm, &pq);
         res.lead_soft_clip = 0;
         res.trail_soft_clip = 0;
+        res.gapped = (b.r1 - b.r0) != qlen;
         res.ref_blocks.push_back({b.r0, b.r1});
         res.mapped = true;
         res.chrom_idx = chain_cid;
@@ -4405,7 +4659,7 @@ static inline void refine_chain_splice(
         res.splice_strand = 0;
         if (res.score >= min_target_sc && res.score >= std::log2(std::max<double>(16.0, double(genome.total_len)))) {
             thread_local std::vector<uint8_t> g_st_tmp;
-            gtf.annotate_alignment(res.ref_blocks, is_rc, protocol_strand, res.gene_hits, res.splice_status, res.tx_hits, &g_st_tmp, want_tx);
+            gtf.annotate_alignment(genome, res.ref_blocks, is_rc, protocol_strand, res.gene_hits, res.splice_status, res.tx_hits, &g_st_tmp, want_tx);
             res.gene_splice_mask.resize(res.gene_hits.size());
             for (size_t gi = 0; gi < res.gene_hits.size(); ++gi) {
                 uint8_t st = (gi < g_st_tmp.size() && g_st_tmp[gi] < 3) ? g_st_tmp[gi] : 2;
@@ -4484,7 +4738,7 @@ static inline void refine_chain_splice(
         auto eval_cand = [&](uint64_t d, uint64_t acc, bool is_annot, double sspace) {
             int64_t sh = int64_t(acc) - int64_t(b0.r0);
             int64_t eff_oh = int64_t(oh) + sh;
-            if (eff_oh < 4 || eff_oh >= int64_t(qlen) - 10 || d < c_lo + uint64_t(eff_oh)) return;
+            if (eff_oh < (is_annot ? 1 : 4) || eff_oh >= int64_t(qlen) - 10 || d < c_lo + uint64_t(eff_oh)) return;
             if (is_homopolymer(0, uint32_t(eff_oh))) return;
             if (genome.has_n(d - uint64_t(eff_oh), uint64_t(eff_oh))) return;
             double ov_sc = 0.0;
@@ -4497,7 +4751,8 @@ static inline void refine_chain_splice(
             if (sh > 0) for (int k = 0; k < int(sh); ++k) shift_delta -= (base2bit(q[oh + k]) == genome.get_base_safe(b0.r0 + k)) ? sm.match : sm.mismatch;
             else if (sh < 0) for (int k = 0; k < int(-sh); ++k) shift_delta += (base2bit(q[oh - 1 - k]) == genome.get_base_safe(b0.r0 - 1 - k)) ? sm.match : sm.mismatch;
             int8_t st = 1;
-            double total_gain = ov_sc + shift_delta + gtf.score_junction(genome, d, acc, st, sspace, is_annot, req_st);
+            // A known transcript is as good a template as the genome: crossing into its next exon costs nothing, however few bases do.
+            double total_gain = ov_sc + shift_delta + (is_annot ? 0.0 : gtf.score_junction(genome, d, acc, st, sspace, false, req_st));
             uint64_t ilen = acc - d; if (total_gain > best_gain + 1e-9 || (std::abs(total_gain - best_gain) <= 1e-9 && ilen < best_intron)) { best_gain = total_gain; best_intron = ilen; best_blk = {0, uint32_t(eff_oh), d - uint64_t(eff_oh), d}; best_acc = acc; }
         };
 
@@ -4507,13 +4762,11 @@ static inline void refine_chain_splice(
             uint64_t qhi = std::min<uint64_t>(b0.r0 + 12, (c_hi > 5) ? (c_hi - 5) : 0);
             if (qlo <= qhi) {
                 auto [ki0, ki1] = gtf.lookup_acc_key_range(qlo, qhi);
-                uint32_t annot_deg = (ki1 > ki0) ? (gtf.acc_off[ki1] - gtf.acc_off[ki0]) : 1U;
-                double deg_d = double(std::max<uint32_t>(1U, annot_deg));
                 for (uint32_t ki = ki0; ki < ki1; ++ki) {
                     uint64_t acc = gtf.acc_keys[ki];
                     for (uint32_t ei = gtf.acc_off[ki]; ei < gtf.acc_off[ki + 1]; ++ei) {
                         uint64_t d = gtf.acc_donor[ei];
-                        if (d >= c_lo + 4 && d < acc) eval_cand(d, acc, true, deg_d);
+                        if (d >= c_lo + 4 && d < acc) eval_cand(d, acc, true, 1.0);
                     }
                 }
             }
@@ -4587,7 +4840,7 @@ static inline void refine_chain_splice(
         auto eval_cand = [&](uint64_t d, uint64_t acc, bool is_annot, double sspace) {
             int64_t sh = int64_t(d) - int64_t(bl.r1);
             int64_t eff_qstart = int64_t(bl.q1) + sh, eff_oh = int64_t(qlen) - eff_qstart;
-            if (eff_oh < 4 || eff_qstart < 10 || acc + uint64_t(eff_oh) >= c_hi) return;
+            if (eff_oh < (is_annot ? 1 : 4) || eff_qstart < 10 || acc + uint64_t(eff_oh) >= c_hi) return;
             if (is_homopolymer(uint32_t(eff_qstart), uint32_t(eff_oh))) return;
             if (genome.has_n(acc, uint64_t(eff_oh))) return;
             double ov_sc = 0.0;
@@ -4600,7 +4853,8 @@ static inline void refine_chain_splice(
             if (sh < 0) for (int k = 0; k < int(-sh); ++k) shift_delta -= (base2bit(q[bl.q1 - 1 - k]) == genome.get_base_safe(bl.r1 - 1 - k)) ? sm.match : sm.mismatch;
             else if (sh > 0) for (int k = 0; k < int(sh); ++k) shift_delta += (base2bit(q[bl.q1 + k]) == genome.get_base_safe(bl.r1 + k)) ? sm.match : sm.mismatch;
             int8_t st = 1;
-            double total_gain = ov_sc + shift_delta + gtf.score_junction(genome, d, acc, st, sspace, is_annot, req_st);
+            // A known transcript is as good a template as the genome: crossing into its next exon costs nothing, however few bases do.
+            double total_gain = ov_sc + shift_delta + (is_annot ? 0.0 : gtf.score_junction(genome, d, acc, st, sspace, false, req_st));
             uint64_t ilen = acc - d; if (total_gain > best_gain + 1e-9 || (std::abs(total_gain - best_gain) <= 1e-9 && ilen < best_intron)) { best_gain = total_gain; best_intron = ilen; best_blk = {uint32_t(eff_qstart), qlen, acc, acc + uint64_t(eff_oh)}; best_don = d; }
         };
 
@@ -4610,13 +4864,11 @@ static inline void refine_chain_splice(
             uint64_t qhi = std::min<uint64_t>(bl.r1 + 10, (c_hi > 41) ? (c_hi - 41) : 0);
             if (qlo <= qhi) {
                 auto [ki0, ki1] = gtf.lookup_donor_key_range(qlo, qhi);
-                uint32_t annot_deg = (ki1 > ki0) ? (gtf.donor_off[ki1] - gtf.donor_off[ki0]) : 1U;
-                double deg_d = double(std::max<uint32_t>(1U, annot_deg));
                 for (uint32_t ki = ki0; ki < ki1; ++ki) {
                     uint64_t d = gtf.donor_keys[ki];
                     for (uint32_t ei = gtf.donor_off[ki]; ei < gtf.donor_off[ki + 1]; ++ei) {
                         uint64_t a = gtf.donor_acc[ei];
-                        if (a > d && a + 4 < c_hi) eval_cand(d, a, true, deg_d);
+                        if (a > d && a + 4 < c_hi) eval_cand(d, a, true, 1.0);
                     }
                 }
             }
@@ -5335,6 +5587,7 @@ static inline void refine_chain_splice(
             ? align_exon_block(q, b.q0, b.q1, genome, b.r0, b.r1, sm, res.cigar, &pq)
             : align_exon_block_score(q, b.q0, b.q1, genome, b.r0, b.r1, sm, &pq));
         res.ref_blocks.push_back({b.r0, b.r1});
+        res.gapped |= (b.q1 - b.q0) != (b.r1 - b.r0) || (bi + 1 < blocks.size() && (blocks[bi + 1].q0 > b.q1 || blocks[bi + 1].r0 <= b.r1 + 20));
         if (bi + 1 < blocks.size()) {
             const auto& bn = blocks[bi + 1];
             int qins = (bn.q0 > b.q1) ? int(bn.q0 - b.q1) : 0;
@@ -5372,7 +5625,7 @@ static inline void refine_chain_splice(
     res.splice_strand = (strand_votes > 0) ? 1 : ((strand_votes < 0) ? -1 : 0);
     if (res.score >= min_target_sc && res.score >= std::log2(std::max<double>(16.0, double(genome.total_len)))) {
         thread_local std::vector<uint8_t> g_st_tmp;
-        gtf.annotate_alignment(res.ref_blocks, is_rc, protocol_strand, res.gene_hits, res.splice_status, res.tx_hits, &g_st_tmp, want_tx);
+        gtf.annotate_alignment(genome, res.ref_blocks, is_rc, protocol_strand, res.gene_hits, res.splice_status, res.tx_hits, &g_st_tmp, want_tx);
         res.gene_splice_mask.resize(res.gene_hits.size());
         for (size_t gi = 0; gi < res.gene_hits.size(); ++gi) {
             uint8_t st = (gi < g_st_tmp.size() && g_st_tmp[gi] < 3) ? g_st_tmp[gi] : 2;
@@ -5381,6 +5634,8 @@ static inline void refine_chain_splice(
     }
     return;
 }
+
+#include "vernier_transcript.hpp"
 
 // Unified Single-Equation Splice-Aware Alignment across All Read Lengths (short & long)
 static inline AlignmentResult align_seeded(
@@ -5408,6 +5663,7 @@ static inline AlignmentResult align_seeded(
     double max_ch_sc = -1e9;
     thread_local VernierIndex::AnchorWork work[2];
     for (int dir = 0; dir < 2; ++dir) idx.build_anchors_low(L, packed[dir], qbuf[dir], syncs[dir], hits[dir], work[dir], rs.junc, dir);
+    idx.add_frequent_anchors(rs, L, work);
     // Chains below 0.8 x the best chain of either strand are never aligned (see the window below), and a score class
     // below that window cannot change which chains may be rescued. So one bar serves both strands: it starts at 0.8 x the
     // best single anchor and rises once the richer strand has been chained.
@@ -5577,6 +5833,58 @@ static inline AlignmentResult align_seeded(
             refine_one(c.i, target);
         }
     }
+    // Where a read with gaps or loose ends fits several loci, each locus is also tried as the transcripts it is annotated
+    // with. `rank` is what loci are compared by: the score, and what the poly(A) tail adds.
+    thread_local std::vector<double> rank;
+    rank.assign(n_try, -1e18);
+    size_t lead = n_try;
+    for (size_t i = 0; i < n_try; ++i) if (have[i]) { rank[i] = refined[i].score; if (lead == n_try || rank[i] > rank[lead]) lead = i; }
+    bool run_tx_align = (n_try > 1);
+    if (!run_tx_align && n_try == 1 && lead < n_try && refined[lead].gapped) {
+        const auto& cc0 = arena.refs[0];
+        const Anchor* a0 = arena.pool.data() + cc0.off;
+        const int8_t w0 = protocol_strand == 0 ? 0 : ((protocol_strand == 1) == (cc0.dir == 0) ? 1 : -1);
+        thread_local std::vector<uint32_t> g0;
+        idx.gtf.genes_over(a0[0].rpos, a0[cc0.len - 1].rpos + a0[cc0.len - 1].len, w0, g0);
+        run_tx_align = (g0.size() > 1);
+    }
+    if (run_tx_align && lead < n_try && (refined[lead].gapped || refined[lead].lead_soft_clip || refined[lead].trail_soft_clip)) {
+        thread_local TranscriptAligner along;
+        thread_local std::vector<TranscriptAligner::Hold> holds;
+        thread_local std::vector<uint32_t> genes_here;
+        for (int dir = 0; dir < 2; ++dir) {
+            bool set = false;
+            for (size_t i = 0; i < n_try; ++i) {
+                const auto& cc = arena.refs[i];
+                if (cc.dir != dir) continue;
+                const Anchor* a = arena.pool.data() + cc.off;
+                const int8_t want = protocol_strand == 0 ? 0 : ((protocol_strand == 1) == (dir == 0) ? 1 : -1);
+                idx.gtf.genes_over(a[0].rpos, a[cc.len - 1].rpos + a[cc.len - 1].len, want, genes_here);
+                if (genes_here.empty()) continue;
+                if (!set) { along.set_read(dir ? rc_seq : seq); set = true; }
+                holds.clear();
+                for (uint32_t x = 0; x < cc.len; ++x) if (a[x].qpos + a[x].len <= L) holds.push_back({a[x].qpos, a[x].len, a[x].rpos});
+                along.new_locus();
+                const double before_rank = rank[i];
+                if (!have[i]) refined[i].reset();
+                for (uint32_t gi : genes_here) for (uint32_t k = idx.gtf.g2t_off[gi]; k < idx.gtf.g2t_off[gi + 1]; ++k) {
+                    const TxRecord& tr = idx.gtf.transcripts[idx.gtf.g2t_txs[k]];
+                    const double r_tx = along.lay(refined[i], rank[i], idx.genome, sm, tr, holds, dir == 1, need_cigar);
+                    if (r_tx > rank[i] + 1e-6) rank[i] = r_tx;
+                }
+                if (refined[i].mapped && rank[i] > before_rank + 1e-6) {
+                    have[i] = 1;
+                    AlignmentResult& res = refined[i];
+                    if (res.score >= std::log2(std::max<double>(16.0, double(idx.genome.total_len)))) {
+                        thread_local std::vector<uint8_t> st;
+                        idx.gtf.annotate_alignment(idx.genome, res.ref_blocks, res.is_rc, protocol_strand, res.gene_hits, res.splice_status, res.tx_hits, &st, want_tx);
+                        res.gene_splice_mask.clear();
+                        for (uint8_t v : st) res.gene_splice_mask.push_back(static_cast<uint8_t>(1u << std::min<uint8_t>(v, 2)));
+                    }
+                }
+            }
+        }
+    }
     bool any_have = false;
     for (size_t i = 0; i < n_try; ++i) any_have |= (have[i] != 0);
     if (!any_have) return best;
@@ -5584,10 +5892,10 @@ static inline AlignmentResult align_seeded(
     // Pure exact alignment score selection (zero post-hoc +4.5-bit junction bonus!)
     size_t best_i = 0;
     while (!have[best_i]) ++best_i;
-    double best_eff = refined[best_i].score;
+    double best_eff = rank[best_i];
     for (size_t i = best_i + 1; i < n_try; ++i) {
         if (!have[i]) continue;
-        double ei = refined[i].score;
+        double ei = rank[i];
         auto sym_tie_lt = [&](const AlignmentResult& a, const AlignmentResult& b) -> bool {
             const auto& ca = idx.genome.chroms[a.chrom_idx];
             const auto& cb = idx.genome.chroms[b.chrom_idx];
@@ -5604,22 +5912,22 @@ static inline AlignmentResult align_seeded(
     best = std::move(refined[best_i]);
     double top_sc = best_eff;
 
-    struct GeneAgg { uint32_t g; double sc; uint8_t mask; };
+    struct GeneAgg { uint32_t g; double sc; uint8_t mask; uint32_t at; };
     thread_local std::vector<GeneAgg> gagg;
     gagg.clear();
     for (size_t j = 0; j < best.gene_hits.size(); ++j) {
         uint8_t mk = (j < best.gene_splice_mask.size()) ? best.gene_splice_mask[j] : static_cast<uint8_t>(1u << std::min<uint8_t>(2, best.splice_status));
-        gagg.push_back({best.gene_hits[j], top_sc, mk});
+        gagg.push_back({best.gene_hits[j], top_sc, mk, uint32_t(best_i)});
     }
     for (size_t i = 0; i < n_try; ++i) {
         if (i == best_i || !have[i]) continue;
-        double ei = refined[i].score;
+        double ei = rank[i];
         if (ei > best.second_score) best.second_score = ei;
         if (ei >= top_sc - mm_window) {
             if (best.gene_hits.empty() && !refined[i].gene_hits.empty()) best.splice_status = refined[i].splice_status;
             for (size_t j = 0; j < refined[i].gene_hits.size(); ++j) {
                 uint8_t mk = (j < refined[i].gene_splice_mask.size()) ? refined[i].gene_splice_mask[j] : static_cast<uint8_t>(1u << std::min<uint8_t>(2, refined[i].splice_status));
-                gagg.push_back({refined[i].gene_hits[j], ei, mk});
+                gagg.push_back({refined[i].gene_hits[j], ei, mk, uint32_t(i)});
             }
             best.tx_hits.insert(best.tx_hits.end(), refined[i].tx_hits.begin(), refined[i].tx_hits.end());
         }
@@ -5628,6 +5936,22 @@ static inline AlignmentResult align_seeded(
     best.gene_splice_mask.clear();
     best.gene_weight_q8.clear();
     if (!gagg.empty()) {
+        // Where the read lies in a transcript tells genes of one locus apart: they share its coordinates. Between copies at
+        // different loci it says nothing: a copied transcript holds the read at the same place, and only the ends that were
+        // annotated differ. So each locus is weighed against its own best gene. (`gagg` lists one locus after another.)
+        if (sm.position) for (size_t i = 0; i < gagg.size();) {
+            size_t j = i;
+            while (j < gagg.size() && gagg[j].at == gagg[i].at) ++j;
+            if (j - i > 1) {
+                const auto& where = gagg[i].at == best_i ? best.ref_blocks : refined[gagg[i].at].ref_blocks;
+                thread_local std::vector<double> d;
+                d.clear();
+                double top = 1e-12;
+                for (size_t x = i; x < j; ++x) { d.push_back(idx.gtf.place_density(gagg[x].g, where, idx.genome, *sm.position)); top = std::max(top, d.back()); }
+                for (size_t x = i; x < j; ++x) gagg[x].sc += std::log2(std::max(1e-12, d[x - i]) / top);
+            }
+            i = j;
+        }
         std::sort(gagg.begin(), gagg.end(), [](const GeneAgg& a, const GeneAgg& b) { return a.g < b.g; });
         double max_g_sc = -1e18;
         for (size_t i = 0; i < gagg.size(); ) {
@@ -5639,7 +5963,7 @@ static inline AlignmentResult align_seeded(
                 bm |= gagg[j].mask;
                 ++j;
             }
-            gagg[best.gene_hits.size()] = {gagg[i].g, bs, bm};
+            gagg[best.gene_hits.size()] = {gagg[i].g, bs, bm, gagg[i].at};
             if (bs > max_g_sc) max_g_sc = bs;
             best.gene_hits.push_back(gagg[i].g);
             best.gene_splice_mask.push_back(bm);

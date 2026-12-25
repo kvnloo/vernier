@@ -7,7 +7,7 @@ from typing import Sequence
 
 import json
 from ._native_bridge import NativeIndex, import_output_libraries_early, is_sra_path, probe_fastqs_native
-from .chemistry import ChemistrySpec, UnresolvedChemistryError, _make_native_const_run_cb, infer_chemistry, infer_chemistry_from_streams
+from .chemistry import LINKED_TAG, ChemistrySpec, UnresolvedChemistryError, _make_native_const_run_cb, infer_chemistry, infer_chemistry_from_streams
 from .seqspec_io import export_seqspec, load_seqspec
 
 
@@ -178,6 +178,15 @@ class Vernier:
                     exit_code=3,
                     diagnostics={"inferred_layout": chem.to_dict()},
                 )
+            if chem.mode == "paired_no_cb" and getattr(chem, "ambiguous_no_cb", False) and not allow_unbarcoded:
+                raise UnresolvedChemistryError(
+                    "VERNIER found no cell barcode in paired-end input (mode=paired_no_cb, cb_len=0). "
+                    "Refusing to collapse reads into a 1-cell pseudobulk row; pass an explicit ChemistrySpec, --seqspec, "
+                    "or allow_unbarcoded=True (--allow-unbarcoded) if this run is intentionally bulk/Smart-seq.",
+                    status="no_barcode_bulk_or_ss2",
+                    exit_code=3,
+                    diagnostics={"inferred_layout": chem.to_dict()},
+                )
             if (
                 is_paired
                 and not allow_unbarcoded
@@ -241,6 +250,10 @@ class Vernier:
                 anchor_spec = f"__SS3__:{tag_s}:{chem.umi_len}:{sp_s}:{int(chem.cdna_stream or 0)}"
             elif chem.mode == "anchor_relative_stagger":
                 anchor_spec = chem.anchor_spec
+            elif chem.anchor_spec.startswith(LINKED_TAG):
+                # Shards of one library must share one layout; otherwise it is learned again from the whole file.
+                shared = layout_from is not None or (emit_shards is not None and not is_sra)
+                anchor_spec = chem.anchor_spec if not shared else "__LINKED_AS_GIVEN__ " + chem.anchor_spec[len(LINKED_TAG):]
 
             if is_sra or emit_shards is not None or spot_range is not None:
                 src_id = (sra_path.name if is_sra and sra_path else r1_list[0].name)

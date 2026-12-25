@@ -238,7 +238,7 @@ def _rc(s: str) -> str:
 
 
 def test_v052_rejects_ver4_index(tmp_path, capfd):
-    """v0.5.2 (VER5) must loudly reject pre-v0.5.2 VER4/VER3 index files instead of silently losing molecules."""
+    """Index files of earlier formats must be rejected loudly instead of silently losing molecules."""
     import struct
     fa = tmp_path / "m.fa"; gtf = tmp_path / "m.gtf"
     fa.write_text(">chr1\n" + "ACGT" * 200 + "\n")
@@ -247,14 +247,15 @@ def test_v052_rejects_ver4_index(tmp_path, capfd):
     idx_p = tmp_path / "ok.vidx"
     v.index.save(str(idx_p))
     raw = bytearray(idx_p.read_bytes())
-    assert struct.unpack("<I", raw[:4])[0] == 0x56455235
-    raw[:4] = struct.pack("<I", 0x56455234)
-    bad_idx = tmp_path / "old_v051.vidx"
-    bad_idx.write_bytes(bytes(raw))
-    with pytest.raises(RuntimeError):
-        Vernier.load_index(str(bad_idx))
-    err_out = capfd.readouterr().err
-    assert "VER5" in err_out and "VER3/VER4" in err_out, err_out
+    assert struct.unpack("<I", raw[:4])[0] == 0x56455236
+    for old in (0x56455234, 0x56455235):
+        raw[:4] = struct.pack("<I", old)
+        bad_idx = tmp_path / "old.vidx"
+        bad_idx.write_bytes(bytes(raw))
+        with pytest.raises(RuntimeError):
+            Vernier.load_index(str(bad_idx))
+        err_out = capfd.readouterr().err
+        assert "VER6" in err_out and "rebuild" in err_out, err_out
 
 
 def test_v052_long_read_mirror_symmetry(tmp_path):

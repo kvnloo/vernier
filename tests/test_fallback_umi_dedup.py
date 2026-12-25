@@ -140,11 +140,12 @@ def test_fallback_30bp_umi_tie_break_is_read_order_invariant(tmp_path: Path):
     mol_tsv.write_text("".join(f"{cb}\t{s1[16:]}\t0\t*\t{st}\t0.0\n" for _, s1, _, st in recs_ab))
     ad_py = quantify_molecules(mol_tsv, [("G1", "GENE1", "protein_coding", 0)], [], whitelist={cb})
 
-    # Total molecules = 2; child (unspliced) merges into P_alpha (spliced) in both orders, matching Python
+    # Total molecules = 2; child (unspliced) merges into P_alpha (spliced) in both orders, matching Python.
+    # A molecule with any intronic read is unspliced, so both are; were the child to join P_beta, P_alpha would stay spliced.
     assert float(ad_ab.X.sum()) == 2.0
     assert float(ad_ba.X.sum()) == 2.0
-    assert float(ad_ab.layers["ambiguous"].sum()) == 1.0
-    assert float(ad_ab.layers["unspliced"].sum()) == 1.0
+    assert float(ad_ab.layers["ambiguous"].sum()) == 0.0
+    assert float(ad_ab.layers["unspliced"].sum()) == 2.0
     assert float(ad_ab.layers["spliced"].sum()) == 0.0
     for layer in ("spliced", "unspliced", "ambiguous"):
         np.testing.assert_allclose(
