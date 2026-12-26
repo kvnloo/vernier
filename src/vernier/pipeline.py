@@ -51,7 +51,8 @@ class Vernier:
         if isinstance(fastq_paths, (str, Path)):
             p_single = Path(fastq_paths)
             if is_sra_path(p_single):
-                stats, streams = probe_fastqs_native([str(p_single)], None, max_reads=max(200000, 5 * max_pilot_reads), pilot_cap=max_pilot_reads)
+                sra_cap = max(15000, int(max_pilot_reads))
+                stats, streams = probe_fastqs_native([str(p_single)], None, max_reads=max(100000, 5 * sra_cap), pilot_cap=sra_cap)
                 if not stats.get("ok", False):
                     raise RuntimeError(stats.get("error") or f"Failed reading .sra file: {p_single}")
                 def _grow_sra(gn: int):
@@ -178,11 +179,10 @@ class Vernier:
                     exit_code=3,
                     diagnostics={"inferred_layout": chem.to_dict()},
                 )
-            if chem.mode == "paired_no_cb" and getattr(chem, "ambiguous_no_cb", False) and not allow_unbarcoded:
+            if chem.mode == "paired_no_cb" and len(r1_list) == 1 and not allow_unbarcoded:
                 raise UnresolvedChemistryError(
-                    "VERNIER found no cell barcode in paired-end input (mode=paired_no_cb, cb_len=0). "
-                    "Refusing to collapse reads into a 1-cell pseudobulk row; pass an explicit ChemistrySpec, --seqspec, "
-                    "or allow_unbarcoded=True (--allow-unbarcoded) if this run is intentionally bulk/Smart-seq.",
+                    "VERNIER found no cell barcode in either mate (mode=paired_no_cb, cb_len=0): bulk RNA, one cell of a plate, or "
+                    "chromatin. Pass allow_unbarcoded=True (--allow-unbarcoded) to count the reads of each file as one cell.",
                     status="no_barcode_bulk_or_ss2",
                     exit_code=3,
                     diagnostics={"inferred_layout": chem.to_dict()},
@@ -193,7 +193,7 @@ class Vernier:
                 and chem.mode in ("standard_droplet", "combinatorial", "anchor_relative_stagger")
                 and chem.cb_len > 0
             ):
-                from .chemistry import _bio_min_block_constant_run, _read_fq_sample
+                from .chemistry import _oligo_run, _read_fq_sample
                 cdna_med = int(getattr(chem, "cdna_median_len", 0) or 0)
                 const_run = int(getattr(chem, "cdna_min_block_const_run", 0) or 0)
                 if cdna_med <= 0:
@@ -207,7 +207,7 @@ class Vernier:
                     if bio_seqs:
                         lens_b = sorted(len(s) for s in bio_seqs)
                         cdna_med = int(lens_b[len(lens_b) // 2])
-                        const_run = _bio_min_block_constant_run(bio_seqs, cdna_med)
+                        const_run = _oligo_run(bio_seqs, cdna_med)
                 if cdna_med > 0:
                     if chem.umi_len == 0 or cdna_med < 30 or const_run >= 10:
                         raise UnresolvedChemistryError(

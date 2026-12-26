@@ -182,6 +182,43 @@ struct FileCloser { void operator()(FILE* f) const { std::fclose(f); } };
 // Bounded-RAM Barcode-Hash Sharded Accumulator:
 //   - Keeps records in RAM for small runs (<= spill_threshold, default 4M mapped reads = 128 MB -> zero disk overhead!)
 //   - Automatically spills to 32 RAII barcode-hash binary shard files in $TMPDIR for 50M-2B read datasets (bounded spill memory)
+class MoleculeRun {
+    static_assert(std::is_trivially_copyable_v<PackedRec>);
+    size_t rows;
+    uint8_t first[sizeof(PackedRec)]{}, column[sizeof(PackedRec)]{};
+    unsigned width = 0;
+    std::vector<uint8_t> bytes;
+public:
+    explicit MoleculeRun(const std::vector<PackedRec>& batch) : rows(batch.size()) {
+        if (!rows) return;
+        std::memcpy(first, &batch.front(), sizeof(first));
+        uint8_t diff[sizeof(PackedRec)]{};
+        for (const auto& row : batch) {
+            const auto* p = reinterpret_cast<const uint8_t*>(&row);
+            for (unsigned j = 0; j < sizeof(first); ++j) diff[j] |= p[j] ^ first[j];
+        }
+        for (unsigned j = 0; j < sizeof(first); ++j) if (diff[j]) column[width++] = j;
+        bytes.resize(rows * width);
+        size_t i = 0;
+        for (const auto& row : batch) {
+            const auto* p = reinterpret_cast<const uint8_t*>(&row);
+            for (unsigned j = 0; j < width; ++j) bytes[i++] = p[column[j]];
+        }
+    }
+    size_t size() const { return rows; }
+    void append(std::vector<PackedRec>& dst) const {
+        const size_t start = dst.size();
+        dst.resize(start + rows);
+        size_t i = 0;
+        for (size_t r = start; r < dst.size(); ++r) {
+            auto* p = reinterpret_cast<uint8_t*>(&dst[r]);
+            std::memcpy(p, first, sizeof(first));
+            for (unsigned j = 0; j < width; ++j) p[column[j]] = bytes[i++];
+        }
+    }
+};
+
+
 struct MolAccumulator {
     static constexpr uint32_t N_SHARDS = 32;
 
@@ -542,6 +579,7 @@ struct QuantResult {
     double umi_m_eff = 0.0;
     uint64_t unlike[3] = {0, 0, 0};                          // reads left out as another genome's, by splice status
     uint64_t unlike_reads() const { return unlike[0] + unlike[1] + unlike[2]; }
+    uint64_t unlike_cells = 0;
     int64_t n_cells_called = 0;
     int64_t n_bc_merged = 0;
     int64_t n_oversaturated_entries = 0;
@@ -1942,6 +1980,95 @@ static inline int64_t call_cells_dm_gtest_csr(
     return n_called;
 }
 
+// A molecule's likelihood for gene j is proportional to the product P[j] of
+// the supplied bytes. An unweighted observation contributes 255 to every
+// gene, so it cancels. Keep rigorous outward bounds on each product; their
+// precision affects only how often a half-step comparison needs more digits.
+struct WeightProduct {
+    static constexpr uint64_t twice = 2 * UINT8_MAX;
+    uint64_t low = 1, high = 1;
+    size_t shift = 0;
+
+    void multiply(uint8_t w) {
+        low *= w;
+        high *= w;
+        // 2 * 255 times a bound plus the denominator must fit below 2^64.
+        if (high > UINT64_MAX / (twice + 1)) {
+            low >>= 8;
+            high = (high + UINT8_MAX) >> 8;
+            shift += 8;
+        }
+    }
+
+    // Is 510 P[a] >= d P[b]? Cancel prime factors first, including those
+    // of d, so that even very deep exact ties leave two empty products.
+    template<class Weight>
+    static bool at_least(size_t a, size_t b, unsigned d, size_t n, const Weight& weight) {
+        int64_t count[twice + 1] = {};
+        ++count[twice]; --count[d];
+        for (size_t i = 0; i < n; ++i) {
+            ++count[weight(i, a)]; --count[weight(i, b)];
+        }
+        std::vector<uint32_t> lhs{1}, rhs{1};
+        for (uint32_t f = twice; f > 1; --f) {
+            if (!count[f]) continue;
+            uint32_t p = 2;
+            while (p * p <= f && f % p) ++p;
+            if (p * p <= f) {
+                count[p] += count[f];
+                count[f / p] += count[f];
+                continue;
+            }
+            auto& digits = count[f] > 0 ? lhs : rhs;
+            for (int64_t k = 0; k < std::abs(count[f]); ++k) {
+                uint64_t carry = 0;
+                for (auto& word : digits) {
+                    carry += uint64_t(word) * f;
+                    word = uint32_t(carry);
+                    carry >>= 32;
+                }
+                if (carry) digits.push_back(uint32_t(carry));
+            }
+        }
+        if (lhs.size() != rhs.size()) return lhs.size() > rhs.size();
+        return !std::lexicographical_compare(lhs.rbegin(), lhs.rend(), rhs.rbegin(), rhs.rend());
+    }
+
+    template<class Weight>
+    static std::vector<uint8_t> relative(std::vector<WeightProduct>& products, size_t n, const Weight& weight) {
+        size_t scale = 0;
+        for (auto& p : products) scale = std::max(scale, p.shift);
+        uint64_t best_low = 0, best_high = 0;
+        for (auto& p : products) {
+            size_t distance = scale - p.shift;
+            p.low = distance < 64 ? p.low >> distance : 0;
+            p.high = distance < 64 ? 1 + ((p.high - 1) >> distance) : 1;
+            best_low = std::max(best_low, p.low);
+            best_high = std::max(best_high, p.high);
+        }
+        std::vector<uint8_t> result;
+        result.reserve(products.size());
+        for (size_t a = 0; a < products.size(); ++a) {
+            const auto& p = products[a];
+            // Q[a] = max(1, round(255 P[a] / max P)), rounding halves up.
+            uint64_t lo = std::max<uint64_t>(1, (twice * p.low + best_high) / (2 * best_high));
+            uint64_t hi = best_low ? std::min<uint64_t>(UINT8_MAX, (twice * p.high + best_low) / (2 * best_low)) : 255;
+            while (lo < hi) {
+                const uint64_t q = (lo + hi + 1) / 2;
+                bool ok = true;
+                for (size_t b = 0; ok && b < products.size(); ++b)
+                    if (a != b && products[b].high >= best_low)
+                        ok = at_least(a, b, unsigned(2 * q - 1), n, weight);
+                if (ok) lo = q;
+                else hi = q - 1;
+            }
+            result.push_back(uint8_t(lo));
+        }
+        if (std::all_of(result.begin(), result.end(), [](uint8_t q) { return q == 255; })) result.clear();
+        return result;
+    }
+};
+
 static inline QuantResult run_native_quantification(
     MolAccumulator& acc,
     uint32_t n_genes,
@@ -2287,10 +2414,12 @@ static inline QuantResult run_native_quantification(
             std::exception_ptr err = nullptr;
         };
         std::atomic<uint64_t> unlike[3] = {};
+        std::atomic<uint64_t> unlike_cells{0};
         // Which genes carry alleles that differ from the reference, from all reads together.
         std::vector<uint32_t> lead(acc.gene_eq_pool.size());           // the gene that suits a set of genes best
         for (size_t id = 0; id < lead.size(); ++id) {
             const auto& w = acc.gene_eq_meta[id].weights;
+            if (std::find(w.begin(), w.end(), 0) != w.end()) throw std::runtime_error("Zero read weight");
             lead[id] = acc.gene_eq_pool[id][w.empty() ? 0 : size_t(std::max_element(w.begin(), w.end()) - w.begin())];
         }
         std::vector<float> allele;
@@ -2362,12 +2491,27 @@ static inline QuantResult run_native_quantification(
                         const size_t to = sc.start[g + 1];
                         reads.clear();
                         for (size_t i = from; i < to; ++i) { const PackedRec& rec = sc.recs[sc.idx[i]]; reads.push_back({rec.evidence(), allele[lead[rec.g_eq_id]]}); }
-                        const double share = SourceTest::foreign_share(reads);
-                        sc.start[g] = w2;
+                        size_t n_asked = 0;
+                        for (const auto& pr : reads) if (SourceTest::Evidence::from(pr.first).asked()) n_asked++;
+                        std::vector<uint32_t> rg(to - from);
                         for (size_t i = from; i < to; ++i) {
-                            if (SourceTest::kept(reads[i - from].first, reads[i - from].second, share)) sc.idx[w2++] = sc.idx[i];
-                            else unlike[std::min<uint32_t>(2, sc.recs[sc.idx[i]].status())]++;
+                            const auto& gv = acc.gene_eq_pool[sc.recs[sc.idx[i]].g_eq_id];
+                            rg[i - from] = (gv.size() == 1) ? gv[0] : UINT32_MAX;
                         }
+                        const auto apart = SourceTest::cell_private_loci(reads, rg);
+                        const double share = SourceTest::foreign_share(reads, apart);
+                        sc.start[g] = w2;
+                        size_t n_cell_kept = 0, n_cell_drop = 0;
+                        for (size_t i = from; i < to; ++i) {
+                            if (SourceTest::kept(reads[i - from].first, reads[i - from].second, share, apart.empty() ? 0.0 : apart[i - from])) {
+                                sc.idx[w2++] = sc.idx[i];
+                                if (SourceTest::Evidence::from(reads[i - from].first).asked()) n_cell_kept++;
+                            } else {
+                                unlike[std::min<uint32_t>(2, sc.recs[sc.idx[i]].status())]++;
+                                n_cell_drop++;
+                            }
+                        }
+                        if (n_asked >= 10 && n_cell_drop > n_cell_kept) unlike_cells++;
                         from = to;
                     }
                     sc.start[key.size()] = w2;
@@ -2437,6 +2581,7 @@ static inline QuantResult run_native_quantification(
             }
             if (cur_sh.err) std::rethrow_exception(cur_sh.err);
             for (int k = 0; k < 3; ++k) qr.unlike[k] = unlike[k].load();
+            qr.unlike_cells = unlike_cells.load();
             const std::vector<PackedRec>& b_recs = cur_sh.recs;
             const auto& shard_cbs = cur_sh.names;
             const size_t n_sh_cells = shard_cbs.size();
@@ -2803,37 +2948,34 @@ static inline QuantResult run_native_quantification(
                         } else {
                             const size_t ng = g_final.size();
                             std::vector<uint8_t> cmask(ng, 0);
-                            std::vector<double> logw(ng, 0.0);
-                            bool any_w = false;
+                            std::vector<WeightProduct> products(ng);
+                            bool weighted = false;
                             for (size_t ri : m.rec_ids) {
                                 const auto& rec = b_recs[ri];
                                 const auto& gv = acc.gene_eq_pool[rec.g_eq_id];
                                 const auto& meta = acc.gene_eq_meta[rec.g_eq_id];
+                                const bool use = meta.weights.size() == gv.size();
+                                weighted |= use;
                                 size_t ig = 0;
                                 for (size_t j = 0; j < ng; ++j) {
                                     while (ig < gv.size() && gv[ig] < g_final[j]) ++ig;
-                                    if (ig < gv.size() && gv[ig] == g_final[j]) {
-                                        cmask[j] |= (meta.masks.size() == gv.size()) ? meta.masks[ig] : static_cast<uint8_t>(1u << std::min<uint32_t>(2, rec.status()));
-                                        if (meta.weights.size() == gv.size() && meta.weights[ig] < 255) {
-                                            logw[j] += std::log2(double(meta.weights[ig]) / 255.0);
-                                            any_w = true;
-                                        }
-                                    }
+                                    const bool present = ig < gv.size() && gv[ig] == g_final[j];
+                                    if (present) cmask[j] |= (meta.masks.size() == gv.size()) ? meta.masks[ig] : static_cast<uint8_t>(1u << std::min<uint32_t>(2, rec.status()));
+                                    if (use) products[j].multiply(present ? meta.weights[ig] : 255);
                                 }
                             }
                             mk.genes = std::move(g_final);
                             mk.layers.resize(ng);
                             for (size_t j = 0; j < ng; ++j) mk.layers[j] = cmask[j] ? mask_to_layer(cmask[j]) : uint8_t(2);
-                            if (any_w) {
-                                double mlw = *std::max_element(logw.begin(), logw.end());
-                                mk.weights.resize(ng);
-                                bool all_255 = true;
-                                for (size_t j = 0; j < ng; ++j) {
-                                    int q = static_cast<int>(std::llround(255.0 * std::exp2(std::clamp(logw[j] - mlw, -30.0, 0.0))));
-                                    mk.weights[j] = static_cast<uint8_t>(std::clamp(q, 1, 255));
-                                    if (mk.weights[j] != 255) all_255 = false;
-                                }
-                                if (all_255) mk.weights.clear();
+                            if (weighted) {
+                                mk.weights = WeightProduct::relative(products, m.rec_ids.size(), [&](size_t i, size_t j) -> uint8_t {
+                                    const auto id = b_recs[m.rec_ids[i]].g_eq_id;
+                                    const auto& gv = acc.gene_eq_pool[id];
+                                    const auto& weights = acc.gene_eq_meta[id].weights;
+                                    if (weights.size() != gv.size()) return 255;
+                                    const auto it = std::lower_bound(gv.begin(), gv.end(), mk.genes[j]);
+                                    return it != gv.end() && *it == mk.genes[j] ? weights[size_t(it - gv.begin())] : 255;
+                                });
                             }
                         }
                         eq_tot[std::move(mk)] += 1.0;

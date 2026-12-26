@@ -16,7 +16,7 @@ from .chemistry import (
     detect_tso_concatemer,
     ChemistrySpec,
     _cross_locus_agreement,
-    _bio_min_block_constant_run,
+    _oligo_run,
     _cross_locus_agreement_combinatorial_lobo,
     _pos_entropy_and_cov,
     _read_fq_paired_sample,
@@ -259,6 +259,11 @@ def probe(
     grow_cb = None
     const_run_cb = None
     if is_paired and bool(stats.get("is_sra", False)):
+        _sra_path = str(r1_paths[0])
+        def _grow_sra(gn: int):
+            _, st_g = probe_fastqs_native([_sra_path], None, max_reads=max(100000, 5 * int(gn)), pilot_cap=int(gn))
+            return st_g[0], st_g[1]
+        grow_cb = _grow_sra
         const_run_cb = _make_native_const_run_cb([Path(r1_paths[0])])
     elif is_paired and (not bool(stats.get("is_sra", False))) and r2_paths is not None:
         r1_p0 = [Path(p) for p in r1_paths]
@@ -369,7 +374,7 @@ def probe(
         const_run = (
             int(spec.cdna_min_block_const_run)
             if (is_paired and spec.cdna_median_len > 0)
-            else (_bio_min_block_constant_run(bio_seqs, cdna_med) if is_paired else 0)
+            else (_oligo_run(bio_seqs, cdna_med) if is_paired else 0)
         )
         is_no_umi_atac = (spec.umi_len == 0)
         is_short_tag = is_paired and (cdna_med < 30 or const_run >= 10)
@@ -404,7 +409,7 @@ def probe(
         med0 = int(st_list[0].get("median", 0)) if len(st_list) >= 1 else 0
         med1 = int(st_list[1].get("median", 0)) if len(st_list) >= 2 else 0
         bio_idx = 1 if med1 >= med0 else 0
-        bio_const_run = _bio_min_block_constant_run(streams[bio_idx], max(med0, med1))
+        bio_const_run = _oligo_run(streams[bio_idx], max(med0, med1))
         if (med0 < 30 and med1 < 30) or (infer_err is not None and bio_const_run >= 10):
             base_out["status"] = "atac_or_short_tag_only"
             base_out["exit_code"] = EXIT_UNSUPPORTED

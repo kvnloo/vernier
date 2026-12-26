@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
@@ -131,130 +133,67 @@ static inline bool cpu_has_avx2() {
     return has;
 }
 
-__attribute__((target("avx2")))
-static inline __m256i avx2_eq_base(__m256i word, __m256i rep, __m256i mask55) {
-    __m256i x = _mm256_xor_si256(word, rep);
-    return _mm256_andnot_si256(_mm256_or_si256(x, _mm256_srli_epi64(x, 1)), mask55);
-}
-
-__attribute__((target("avx2")))
-static inline __m256i avx2_shrd4(__m256i w0, __m256i w1, int sh) {
-    // 64-bit funnel right shift across w0 and w1 (sh in {2,4,6,8,10})
-    return _mm256_or_si256(_mm256_srli_epi64(w0, sh), _mm256_slli_epi64(w1, 64 - sh));
-}
-
-template <typename Fn>
-__attribute__((target("avx2")))
-static inline void scan_kmer6_lsb_fwd_avx2(const uint64_t* bits, uint64_t nb, uint64_t lo, uint64_t hi, const uint8_t b[6], Fn&& fn) {
-    constexpr uint64_t REP = 0x5555555555555555ULL;
-    const __m256i mask55 = _mm256_set1_epi64x(static_cast<long long>(REP));
-    const __m256i r0 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[0]) * REP));
-    const __m256i r1 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[1]) * REP));
-    const __m256i r2 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[2]) * REP));
-    const __m256i r3 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[3]) * REP));
-    const __m256i r4 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[4]) * REP));
-    const __m256i r5 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[5]) * REP));
-    uint64_t wi = lo >> 5;
-    const uint64_t w_hi = (hi - 1) >> 5;
-    while (wi + 4 < nb && wi + 3 <= w_hi) {
-        __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bits + wi));
-        __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bits + wi + 1));
-        __m256i m = avx2_eq_base(w0, r0, mask55);
-        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 2), r1, mask55));
-        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 4), r2, mask55));
-        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 6), r3, mask55));
-        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 8), r4, mask55));
-        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 10), r5, mask55));
-        if (__builtin_expect(!_mm256_testz_si256(m, m), 0)) {
-            alignas(32) uint64_t lanes[4];
-            _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), m);
-            for (int k = 0; k < 4; ++k) {
-                uint64_t mk = lanes[k];
-                uint64_t base_p = (wi + static_cast<uint64_t>(k)) << 5;
-                while (mk) {
-                    uint32_t lane = static_cast<uint32_t>(__builtin_ctzll(mk)) >> 1;
-                    uint64_t p = base_p + lane;
-                    if (p >= lo && p < hi) fn(p);
-                    mk &= mk - 1;
-                }
+// A six-base word occupies twelve consecutive bits. Each byte is
+// the start of four possible words: at bit offsets 0, 2, 4 and 6.
+// Test those four alignments across adjacent bytes in parallel.
+struct Word6 {
+    uint16_t pattern;
+    explicit Word6(const uint8_t b[6]) : pattern(0) {
+        for (unsigned i=0; i<6; ++i) pattern |= uint16_t(b[i]) << (2*i);
+    }
+    template<bool rev, class Fn>
+    void emit(const uint8_t* p, size_t size, uint64_t i, uint64_t lo, uint64_t hi, Fn& fn) const {
+        if (i >= size) return;
+        uint32_t v=0;
+        std::memcpy(&v,p+i,std::min<size_t>(3,size-i));
+        for (unsigned j=0;j<4;++j) {
+            const unsigned offset = rev ? 3-j : j;
+            const uint64_t pos=i*4+offset;
+            if (((v>>(2*offset))&4095U)==pattern && pos>=lo && pos<hi) fn(pos);
+        }
+    }
+    __attribute__((target("avx2"))) static __m256i byte(unsigned x) { return _mm256_set1_epi8(char(x)); }
+    template<bool rev,class Fn>
+    __attribute__((target("avx2")))
+    void scan(const uint64_t* bits,size_t n,uint64_t lo,uint64_t hi,Fn& fn) const {
+        if (lo >= hi || n == 0) return;
+        const uint8_t* p=reinterpret_cast<const uint8_t*>(bits);
+        const size_t size=n*sizeof(uint64_t);
+        const uint64_t first=lo/4;
+        const uint64_t end=std::min<uint64_t>((hi+3)/4, size);
+        if (first >= end) return;
+        const __m256i a0=byte(pattern),a1=byte(pattern>>8),b0=byte(pattern<<2),b1=byte(pattern>>6),
+                      c0=byte(pattern<<4),c1=byte(pattern>>4),d0=byte(pattern<<6),d1=byte(pattern>>2),d2=byte(pattern>>10);
+        const __m256i low4=byte(15), low6=byte(63),low2=byte(3);
+        constexpr size_t lanes=sizeof(__m256i);
+        const uint64_t count=(end-first+lanes-1)/lanes;
+        for (uint64_t tile=0;tile<count;++tile) {
+            const uint64_t base=first+(rev ? count-tile-1 : tile)*lanes;
+            if (base >= size) continue;
+            const uint8_t* data=p+base;
+            alignas(32) uint8_t tail[lanes+2];
+            if (size-base<sizeof(tail)) {
+                std::memset(tail,0,sizeof(tail));
+                std::memcpy(tail,data,size-base);
+                data=tail;
+            }
+            const __m256i a=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data));
+            const __m256i b=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data+1));
+            const __m256i c=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data+2));
+            const __m256i m0=_mm256_and_si256(_mm256_cmpeq_epi8(a,a0), _mm256_cmpeq_epi8(_mm256_and_si256(b,low4),a1));
+            const __m256i m1=_mm256_and_si256(_mm256_cmpeq_epi8(_mm256_andnot_si256(low2,a),b0), _mm256_cmpeq_epi8(_mm256_and_si256(b,low6),b1));
+            const __m256i m2=_mm256_and_si256(_mm256_cmpeq_epi8(_mm256_andnot_si256(low4,a),c0), _mm256_cmpeq_epi8(b,c1));
+            const __m256i m3=_mm256_and_si256(_mm256_cmpeq_epi8(b,d1), _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_andnot_si256(low6,a),d0), _mm256_cmpeq_epi8(_mm256_and_si256(c,low2),d2)));
+            const __m256i match=_mm256_or_si256(_mm256_or_si256(m0,m1), _mm256_or_si256(m2,m3));
+            unsigned mask=unsigned(_mm256_movemask_epi8(match));
+            while (mask) {
+                const unsigned j=rev ? std::bit_width(mask)-1U : std::countr_zero(mask);
+                if (base+j<end) emit<rev>(p,size,base+j,lo,hi,fn);
+                mask ^= 1U << j;
             }
         }
-        wi += 4;
     }
-    const uint64_t s0 = uint64_t(b[0]) * REP, s1 = uint64_t(b[1]) * REP, s2 = uint64_t(b[2]) * REP;
-    const uint64_t s3 = uint64_t(b[3]) * REP, s4 = uint64_t(b[4]) * REP, s5 = uint64_t(b[5]) * REP;
-    auto eq = [](uint64_t w, uint64_t r) { uint64_t x = w ^ r; return ~(x | (x >> 1)) & REP; };
-    for (; wi <= w_hi; ++wi) {
-        uint64_t w0 = bits[wi], w1 = (wi + 1 < nb) ? bits[wi + 1] : 0ULL;
-        uint64_t m = eq(w0, s0) & eq((w0 >> 2) | (w1 << 62), s1) & eq((w0 >> 4) | (w1 << 60), s2)
-                   & eq((w0 >> 6) | (w1 << 58), s3) & eq((w0 >> 8) | (w1 << 56), s4) & eq((w0 >> 10) | (w1 << 54), s5);
-        uint64_t base_p = wi << 5;
-        while (m) {
-            uint32_t lane = static_cast<uint32_t>(__builtin_ctzll(m)) >> 1;
-            uint64_t p = base_p + lane;
-            if (p >= lo && p < hi) fn(p);
-            m &= m - 1;
-        }
-    }
-}
-
-template <typename Fn>
-__attribute__((target("avx2")))
-static inline void scan_kmer6_lsb_rev_avx2(const uint64_t* bits, uint64_t nb, uint64_t lo, uint64_t hi, const uint8_t b[6], Fn&& fn) {
-    constexpr uint64_t REP = 0x5555555555555555ULL;
-    const __m256i mask55 = _mm256_set1_epi64x(static_cast<long long>(REP));
-    const __m256i r0 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[0]) * REP));
-    const __m256i r1 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[1]) * REP));
-    const __m256i r2 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[2]) * REP));
-    const __m256i r3 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[3]) * REP));
-    const __m256i r4 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[4]) * REP));
-    const __m256i r5 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[5]) * REP));
-    const uint64_t w_lo = lo >> 5;
-    uint64_t wi = (hi - 1) >> 5;
-    while (wi >= w_lo + 3 && wi + 1 < nb) {
-        uint64_t ws = wi - 3;
-        __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bits + ws));
-        __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bits + ws + 1));
-        __m256i m = avx2_eq_base(w0, r0, mask55);
-        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 2), r1, mask55));
-        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 4), r2, mask55));
-        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 6), r3, mask55));
-        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 8), r4, mask55));
-        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 10), r5, mask55));
-        if (__builtin_expect(!_mm256_testz_si256(m, m), 0)) {
-            alignas(32) uint64_t lanes[4];
-            _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), m);
-            for (int k = 3; k >= 0; --k) {
-                uint64_t mk = lanes[k];
-                uint64_t base_p = (ws + static_cast<uint64_t>(k)) << 5;
-                while (mk) {
-                    uint32_t lane = static_cast<uint32_t>(63 - __builtin_clzll(mk)) >> 1;
-                    uint64_t p = base_p + lane;
-                    if (p >= lo && p < hi) fn(p);
-                    mk ^= (1ULL << (lane << 1));
-                }
-            }
-        }
-        if (wi < w_lo + 4) return;
-        wi -= 4;
-    }
-    const uint64_t s0 = uint64_t(b[0]) * REP, s1 = uint64_t(b[1]) * REP, s2 = uint64_t(b[2]) * REP;
-    const uint64_t s3 = uint64_t(b[3]) * REP, s4 = uint64_t(b[4]) * REP, s5 = uint64_t(b[5]) * REP;
-    auto eq = [](uint64_t w, uint64_t r) { uint64_t x = w ^ r; return ~(x | (x >> 1)) & REP; };
-    for (; ; --wi) {
-        uint64_t w0 = bits[wi], w1 = (wi + 1 < nb) ? bits[wi + 1] : 0ULL;
-        uint64_t m = eq(w0, s0) & eq((w0 >> 2) | (w1 << 62), s1) & eq((w0 >> 4) | (w1 << 60), s2)
-                   & eq((w0 >> 6) | (w1 << 58), s3) & eq((w0 >> 8) | (w1 << 56), s4) & eq((w0 >> 10) | (w1 << 54), s5);
-        uint64_t base_p = wi << 5;
-        while (m) {
-            uint32_t lane = static_cast<uint32_t>(63 - __builtin_clzll(m)) >> 1;
-            uint64_t p = base_p + lane;
-            if (p >= lo && p < hi) fn(p);
-            m ^= (1ULL << (lane << 1));
-        }
-        if (wi == w_lo) break;
-    }
-}
+};
 #endif
 
 
@@ -902,7 +841,7 @@ struct PackedGenome {
         if (lo >= hi) return;
 #if VERNIER_HAS_X86_SIMD
         if (cpu_has_avx2() && hi - lo >= 256) {
-            scan_kmer6_lsb_fwd_avx2(bits.ptr, bits.size(), lo, hi, b, fn);
+            Word6(b).scan<false>(bits.ptr, bits.size(), lo, hi, fn);
             return;
         }
 #endif
@@ -939,7 +878,7 @@ struct PackedGenome {
         if (lo >= hi) return;
 #if VERNIER_HAS_X86_SIMD
         if (cpu_has_avx2() && hi - lo >= 256) {
-            scan_kmer6_lsb_rev_avx2(bits.ptr, bits.size(), lo, hi, b, fn);
+            Word6(b).scan<true>(bits.ptr, bits.size(), lo, hi, fn);
             return;
         }
 #endif
@@ -1926,6 +1865,7 @@ static inline std::string eulerian_dinuc_shuffle(const std::string& seq, uint64_
 // =============================================================================
 } // namespace vernier
 #include "vernier_fast.hpp"
+#include "vernier_projection.hpp"
 namespace vernier {
 
 class VernierIndex {
@@ -1971,6 +1911,8 @@ public:
     // Zero-copy mmap backing state
     void* mmap_base = nullptr;
     size_t mmap_size = 0;
+    int mmap_fd = -1;
+    bool is_ver6 = false;
 
     VernierIndex() = default;
     VernierIndex(const VernierIndex&) = delete;
@@ -1998,6 +1940,7 @@ public:
         }
         mmap_base = nullptr;
         mmap_size = 0;
+        if (mmap_fd >= 0) { ::close(mmap_fd); mmap_fd = -1; }
     }
 
     inline uint64_t get_posting(size_t i) const {
@@ -2012,40 +1955,11 @@ public:
         return (km < r) ? km : r;
     }
 
-    static inline const uint16_t* rc8_table() {
-        static const std::array<uint16_t, 65536> tbl = []() {
-            std::array<uint16_t, 65536> a{};
-            for (uint32_t v = 0; v < 65536; ++v) {
-                uint32_t r = 0, x = v;
-                for (int i = 0; i < 8; ++i) { r = (r << 2) | ((x & 3U) ^ 3U); x >>= 2; }
-                a[v] = static_cast<uint16_t>(r);
-            }
-            return a;
-        }();
-        return tbl.data();
-    }
-
     static inline uint64_t rc_kmer_bits(uint64_t v, int len) {
-        const uint16_t* tbl = rc8_table();
-        if (__builtin_expect(len == 16, 1)) {
-            return (uint64_t(tbl[v & 0xFFFFULL]) << 16) | uint64_t(tbl[(v >> 16) & 0xFFFFULL]);
-        }
-        if (__builtin_expect(len == 8, 1)) {
-            return uint64_t(tbl[v & 0xFFFFULL]);
-        }
-        if (len <= 8) {
-            return uint64_t(tbl[v & 0xFFFFULL]) >> (2 * (8 - len));
-        }
-        if (len <= 16) {
-            uint64_t full = (uint64_t(tbl[v & 0xFFFFULL]) << 16) | uint64_t(tbl[(v >> 16) & 0xFFFFULL]);
-            return full >> (2 * (16 - len));
-        }
-        uint64_t r = 0;
-        for (int i = 0; i < len; ++i) {
-            r = (r << 2) | ((v & 3ULL) ^ 3ULL);
-            v >>= 2;
-        }
-        return r;
+        v = __builtin_bswap64(~v);
+        v = ((v & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((v >> 4) & 0x0F0F0F0F0F0F0F0FULL);
+        v = ((v & 0x3333333333333333ULL) << 2) | ((v >> 2) & 0x3333333333333333ULL);
+        return len ? v >> (64 - 2 * len) : 0;
     }
 
     inline void extract_syncmers(const uint8_t* seq, uint32_t len,
@@ -2142,6 +2056,22 @@ public:
         for (size_t i = 0, n = fwd.size(); i < n; ++i) rev[n - 1 - i] = {Lk - fwd[i].first, rk[i]};
     }
 
+    void genome_syncmers(uint64_t c0, uint64_t c1, std::vector<uint8_t>& cbuf,
+                         std::vector<std::pair<uint32_t, uint64_t>>& syncs) const {
+        uint32_t clen = static_cast<uint32_t>(c1 - c0);
+        cbuf.resize(clen);
+        for (uint32_t i = 0; i < clen; ++i) cbuf[i] = genome.get_base_fast(c0 + i);
+        auto it = std::lower_bound(genome.n_runs.begin(), genome.n_runs.end(), c0,
+            [](const std::pair<uint64_t, uint64_t>& iv, uint64_t p) { return iv.second <= p; });
+        while (it != genome.n_runs.end() && it->first < c1) {
+            uint64_t s0 = std::max(c0, it->first) - c0;
+            uint64_t e0 = std::min(c1, it->second) - c0;
+            for (uint64_t p = s0; p < e0; ++p) cbuf[p] = 4;
+            ++it;
+        }
+        extract_syncmers(cbuf.data(), clen, syncs);
+    }
+
     // Low-RAM Streaming 16-Shard Build
     void build(const std::string& fasta_path, const std::string& gtf_path, int n_threads = 0) {
         unmap_backing();
@@ -2152,6 +2082,7 @@ public:
         gtf.load_gtf(gtf_path, genome);
 
         use_64bit_pos = (genome.total_len > 4294000000ULL);
+        is_ver6 = true;
         is_syncmer_only = true;
         k = static_cast<int>(std::ceil(std::log(double(genome.total_len)) / std::log(4.0)));
         k = std::clamp(k, 12, 20);
@@ -2240,18 +2171,7 @@ public:
                 #pragma omp for schedule(dynamic)
                 for (size_t chi = 0; chi < chunks.size(); ++chi) {
                     uint64_t c0 = chunks[chi].start, c1 = chunks[chi].end;
-                    uint32_t clen = static_cast<uint32_t>(c1 - c0);
-                    cbuf.resize(clen);
-                    for (uint32_t i = 0; i < clen; ++i) cbuf[i] = genome.get_base_fast(c0 + i);
-                    auto it = std::lower_bound(genome.n_runs.begin(), genome.n_runs.end(), c0,
-                        [](const std::pair<uint64_t, uint64_t>& iv, uint64_t p) { return iv.second <= p; });
-                    while (it != genome.n_runs.end() && it->first < c1) {
-                        uint64_t s0 = std::max(c0, it->first) - c0;
-                        uint64_t e0 = std::min(c1, it->second) - c0;
-                        for (uint64_t p = s0; p < e0; ++p) cbuf[p] = 4;
-                        ++it;
-                    }
-                    extract_syncmers(cbuf.data(), clen, syncs);
+                    genome_syncmers(c0, c1, cbuf, syncs);
                     for (auto& [pos, km] : syncs) {
                         uint64_t gpos = c0 + pos;
                         if (gpos >= chunks[chi].start + CHUNK_BP) continue; // avoid duplicate at chunk overlap!
@@ -2725,13 +2645,98 @@ public:
         if (!cs_out.good()) throw std::runtime_error("I/O error writing VERNIER index checksum: " + path);
     }
 
+    // The VER5 primary lists cover each ordinary syncmer start exactly once. The other
+    // syncmer starts in the embedded reference are precisely the missing repeat table.
+    // Rebuild that complement, then use the same context ordering as a fresh index.
+    template <typename Pos>
+    void restore_frequent() {
+        if (genome.total_len - 1 > std::numeric_limits<Pos>::max())
+            throw std::runtime_error("Invalid VER5 coordinate width");
+        std::vector<uint64_t> present((genome.total_len + 63) / 64, 0);
+        release_resident();
+        bool bad = false;
+        #pragma omp parallel for reduction(||:bad) schedule(static)
+        for (size_t i = 0; i < num_postings(); ++i) {
+            const uint64_t p = get_posting(i);
+            if (p >= genome.total_len) { bad = true; continue; }
+            #pragma omp atomic update
+            present[p >> 6] |= uint64_t(1) << (p & 63);
+        }
+        if (bad) throw std::runtime_error("Invalid VER5 posting position");
+        release_resident();
+
+        // Tile the scan: each worker holds only a stretch of unpacked bases and their hashes.
+        constexpr uint64_t span = 1ULL << 18;
+        struct Tile { uint64_t start, stop; };
+        std::vector<Tile> tiles;
+        uint64_t previous_end = 0;
+        for (const auto& c : genome.chroms) {
+            if (c.offset < previous_end || c.offset > genome.total_len || c.length > genome.total_len - c.offset)
+                throw std::runtime_error("Invalid VER5 chromosome limits");
+            const uint64_t end = c.offset + c.length;
+            previous_end = end;
+            for (uint64_t p = c.offset; p < end; p += span)
+                tiles.push_back({p, std::min(end, p + span + uint64_t(k) - 1)});
+        }
+        const int nt = omp_get_max_threads();
+        std::vector<std::unordered_map<uint64_t, std::vector<Pos>>> bins(nt);
+        std::exception_ptr failure;
+        #pragma omp parallel num_threads(nt)
+        {
+            std::vector<uint8_t> codes;
+            std::vector<std::pair<uint32_t, uint64_t>> syncs;
+            auto& words = bins[omp_get_thread_num()];
+            #pragma omp for schedule(dynamic)
+            for (size_t i = 0; i < tiles.size(); ++i) {
+                try {
+                    const auto [begin, end] = tiles[i];
+                    genome_syncmers(begin, end, codes, syncs);
+                    for (const auto& [offset, word] : syncs) {
+                        const uint64_t p = begin + offset;
+                        if (!(present[p >> 6] & (uint64_t(1) << (p & 63))))
+                            words[canon_kmer(word)].push_back(static_cast<Pos>(p));
+                    }
+                } catch (...) {
+                    #pragma omp critical(vernier_legacy_failure)
+                    if (!failure) failure = std::current_exception();
+                }
+            }
+        }
+        if (failure) std::rethrow_exception(failure);
+        std::vector<uint64_t>().swap(present);
+        std::unordered_map<uint64_t, size_t> off;
+        for (const auto& b : bins) for (const auto& [word, list] : b) off[word] += list.size();
+        std::vector<uint64_t> keys, starts{0};
+        for (auto& [word, count] : off) {
+            if (count <= MAX_COPIES) throw std::runtime_error("Incomplete VER5 primary list");
+            keys.push_back(word);
+            const size_t pos = starts.back();
+            starts.push_back(pos + count);
+            count = pos;
+        }
+        std::vector<uint32_t> p32;
+        std::vector<uint64_t> p64;
+        auto& positions = [&]() -> std::vector<Pos>& {
+            if constexpr (sizeof(Pos) == 4) return p32;
+            else return p64;
+        }();
+        positions.resize(starts.back());
+        for (auto& b : bins) for (const auto& [word, list] : b) {
+            size_t& p = off.at(word);
+            std::copy(list.begin(), list.end(), positions.begin() + p);
+            p += list.size();
+        }
+        bins.clear();
+        build_frequent(keys, starts, p32, p64, nt);
+    }
+
     void load(const std::string& path) {
         unmap_backing();
         struct FdGuard {
             int fd = -1;
             ~FdGuard() { if (fd >= 0) ::close(fd); }
         };
-        FdGuard fg{::open(path.c_str(), O_RDONLY)};
+        FdGuard fg{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
         if (fg.fd < 0) throw std::runtime_error("Cannot open index for read: " + path);
         struct stat st_b{};
         if (fstat(fg.fd, &st_b) != 0 || st_b.st_size < 72)
@@ -2741,21 +2746,22 @@ public:
         // Zero-copy mmap first so we can verify the 64-bit integrity checksum BEFORE trusting ANY header field!
         void* mapped = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fg.fd, 0);
         if (mapped == MAP_FAILED) throw std::runtime_error("mmap failed on VERNIER index: " + path);
-        madvise(mapped, fsz, MADV_WILLNEED);
         mmap_base = mapped; mmap_size = fsz;
 
         const uint8_t* base = static_cast<const uint8_t*>(mapped);
+        bool legacy = false;
         // Check format magic before checksumming multi-GB file so legacy VER3/VER4 fail immediately with clear guidance
         {
             uint32_t hdr_magic = 0;
             std::memcpy(&hdr_magic, base, 4);
-            if (hdr_magic >= 0x56455233U && hdr_magic <= 0x56455235U) {
+            if (hdr_magic >= 0x56455233U && hdr_magic <= 0x56455234U) {
                 unmap_backing();
-                throw std::runtime_error("Incompatible VERNIER index format (VER3 to VER5, from an earlier release); this version requires a VER6 index -- rebuild with 'vernier index'");
+                throw std::runtime_error("Incompatible VERNIER index format (VER3 or VER4); this version requires VER5 or VER6 -- rebuild with 'vernier index'");
             }
-            if (hdr_magic != 0x56455236U) {
+            legacy = hdr_magic == 0x56455235U;
+            if (!legacy && hdr_magic != 0x56455236U) {
                 unmap_backing();
-                throw std::runtime_error("Invalid or unsupported VERNIER index magic (expected VER6)");
+                throw std::runtime_error("Invalid or unsupported VERNIER index magic (expected VER5 or VER6)");
             }
         }
         // Verify trailing 8-byte FNV-1a checksum & "VERE" trailer (rejects 100% of truncated or bit-flipped files!)
@@ -2764,14 +2770,22 @@ public:
         std::memcpy(&expected_csum, base + payload_end, 8);
         uint64_t actual_csum = 0xcbf29ce484222325ULL;
         const size_t nw_tot = payload_end / 8;
-        #pragma omp parallel for reduction(^:actual_csum) schedule(static)
-        for (size_t i = 0; i < nw_tot; ++i) {
-            uint64_t w = 0; std::memcpy(&w, base + i * 8, 8);
-            actual_csum ^= mix64(w ^ (uint64_t(i) + 1ULL));
+        constexpr size_t step = INDEX_BUFFER_BYTES / sizeof(uint64_t);
+        int failed = 0;
+        #pragma omp parallel reduction(^:actual_csum) reduction(|:failed)
+        {
+            std::vector<uint64_t> block(std::min(step, nw_tot));
+            #pragma omp for schedule(static)
+            for (size_t start = 0; start < nw_tot; start += step) {
+                const size_t n = std::min(step, nw_tot - start);
+                if (!index_read(fg.fd, start * 8, block.data(), n * 8)) { failed = 1; continue; }
+                for (size_t i = 0; i < n; ++i) actual_csum ^= mix64(block[i] ^ (uint64_t(start + i) + 1ULL));
+            }
         }
         for (size_t i = nw_tot * 8; i < payload_end; ++i) actual_csum ^= mix64(uint64_t(base[i]) | (uint64_t(i) << 8));
-        if (actual_csum != expected_csum) {
+        if (failed || actual_csum != expected_csum) {
             unmap_backing();
+            if (legacy) throw std::runtime_error("VER5 checksum mismatch; rebuild as VER6");
             throw std::runtime_error("Corrupt VERNIER index (checksum mismatch): " + path);
         }
 
@@ -2780,14 +2794,10 @@ public:
         if (!is.read(reinterpret_cast<char*>(&magic), 4)) {
             unmap_backing(); throw std::runtime_error("Invalid or truncated VERNIER index header");
         }
-        if (magic >= 0x56455233U && magic <= 0x56455235U) {
-            unmap_backing();
-            throw std::runtime_error("Incompatible VERNIER index format (VER3 to VER5, from an earlier release); this version requires a VER6 index -- rebuild with 'vernier index'");
+        if (magic != (legacy ? 0x56455235U : 0x56455236U)) {
+            unmap_backing(); throw std::runtime_error("Invalid or unsupported VERNIER index magic (expected VER5 or VER6)");
         }
-        if (magic != 0x56455236U) {
-            unmap_backing(); throw std::runtime_error("Invalid or unsupported VERNIER index magic (expected VER6)");
-        }
-        const bool is_ver4 = true;
+        is_ver6 = !legacy;
         is_syncmer_only = true;
         is.read(reinterpret_cast<char*>(&k), 4);
         is.read(reinterpret_cast<char*>(&s), 4);
@@ -2805,7 +2815,8 @@ public:
 
         is.read(reinterpret_cast<char*>(&genome.total_len), 8);
         uint32_t nc = 0; is.read(reinterpret_cast<char*>(&nc), 4);
-        if (!is.good() || nc == 0 || nc > 10000000U || genome.total_len == 0) {
+        if (!is.good() || nc == 0 || nc > 10000000U || genome.total_len == 0 ||
+            (genome.total_len - 1) / 32 >= payload_end / 8) {
             unmap_backing(); throw std::runtime_error("Corrupt contig header");
         }
         genome.chroms.resize(nc); genome.chrom_id.clear();
@@ -2821,16 +2832,18 @@ public:
         if (!is.good() || nn > 50000000ULL) { unmap_backing(); throw std::runtime_error("Corrupt N-run header"); }
         genome.n_runs.resize(nn);
         if (nn) is.read(reinterpret_cast<char*>(genome.n_runs.data()), static_cast<std::streamsize>(nn * 16ULL));
-
-        if (is_ver4) {
-            if (!is.read(reinterpret_cast<char*>(genome.bg_freq), sizeof(genome.bg_freq)) ||
-                !is.read(reinterpret_cast<char*>(&junc_bkt_mask), 4) ||
-                !is.read(reinterpret_cast<char*>(&gtf.mean_annot_junc_bits), 8)) {
-                unmap_backing(); throw std::runtime_error("Truncated VER4 metadata header");
+        uint64_t prev = 0;
+        for (const auto& [begin, end] : genome.n_runs) {
+            if (begin < prev || begin >= end || end > genome.total_len) {
+                unmap_backing(); throw std::runtime_error("Corrupt VERNIER N-run bounds");
             }
-        } else {
-            for (int b = 0; b < 4; ++b) genome.bg_freq[b] = 0.25;
-            junc_bkt_mask = 0;
+            prev = end;
+        }
+
+        if (!is.read(reinterpret_cast<char*>(genome.bg_freq), sizeof(genome.bg_freq)) ||
+            !is.read(reinterpret_cast<char*>(&junc_bkt_mask), 4) ||
+            !is.read(reinterpret_cast<char*>(&gtf.mean_annot_junc_bits), 8)) {
+            unmap_backing(); throw std::runtime_error("Truncated VERNIER metadata header");
         }
 
         try {
@@ -2841,7 +2854,7 @@ public:
         }
 
         uint64_t sizes[15] = {0};
-        size_t n_arr = is_ver4 ? 15 : 8;
+        const size_t n_arr = legacy ? 12 : 15;
         if (!is.read(reinterpret_cast<char*>(sizes), n_arr * sizeof(uint64_t))) { unmap_backing(); throw std::runtime_error("Truncated array sizes"); }
         size_t off = static_cast<size_t>(is.tellg());
         is.close();
@@ -2865,26 +2878,26 @@ public:
         bind_t(l2_keys, sizes[5]);
         bind_t(l2_off, sizes[6]);
         bind_t(l2_vals, sizes[7]);
-        if (is_ver4) {
-            bind_t(junc_bkt, sizes[8]);
-            bind_t(junc_keys, sizes[9]);
-            bind_t(junc_off, sizes[10]);
-            bind_t(junc_vals, sizes[11]);
+        bind_t(junc_bkt, sizes[8]);
+        bind_t(junc_keys, sizes[9]);
+        bind_t(junc_off, sizes[10]);
+        bind_t(junc_vals, sizes[11]);
+        if (!legacy) {
             bind_t(hv_keys, sizes[12]);
             bind_t(hv_off, sizes[13]);
             if (use_64bit_pos) { hv_pos32.clear(); bind_t(hv_pos64, sizes[14]); } else { hv_pos64.clear(); bind_t(hv_pos32, sizes[14]); }
             if (hv_off.size() != hv_keys.size() + 1 || hv_off[hv_off.size() - 1] != sizes[14]) {
                 unmap_backing(); throw std::runtime_error("Corrupt VERNIER frequent-seed dimensions");
             }
-            if (junc_bkt.size() >= 2 && (junc_bkt.size() != size_t(junc_bkt_mask) + 2 ||
-                junc_off.size() != junc_keys.size() + 1 ||
-                junc_bkt[junc_bkt.size() - 1] > junc_keys.size() ||
-                junc_off[junc_off.size() - 1] > junc_vals.size())) {
-                unmap_backing(); throw std::runtime_error("Corrupt VER4 junction syncmer dimensions");
-            }
+        }
+        if (junc_bkt.size() >= 2 && (junc_bkt.size() != size_t(junc_bkt_mask) + 2 ||
+            junc_off.size() != junc_keys.size() + 1 ||
+            junc_bkt[junc_bkt.size() - 1] > junc_keys.size() ||
+            junc_off[junc_off.size() - 1] > junc_vals.size())) {
+            unmap_backing(); throw std::runtime_error("Corrupt VERNIER junction syncmer dimensions");
         }
 
-        if (off + 4 > payload_end) { unmap_backing(); throw std::runtime_error("Truncated VERNIER trailer"); }
+        if (off + 4 != payload_end) { unmap_backing(); throw std::runtime_error("Unexpected VERNIER trailer offset"); }
         uint32_t trailer = 0;
         std::memcpy(&trailer, base + off, 4);
         if (trailer != 0x56455245U ||
@@ -2902,7 +2915,13 @@ public:
         }
         genome.build_fast_tables();
         gtf.compute_mean_annot_junc_bits(genome);
-        if (!is_ver4) { build_junction_syncmers(); }
+        if (legacy) {
+            try {
+                if (use_64bit_pos) restore_frequent<uint64_t>();
+                else restore_frequent<uint32_t>();
+            } catch (...) { unmap_backing(); throw; }
+        }
+        mmap_fd = std::exchange(fg.fd, -1);
     }
 
     inline bool lookup(uint64_t km, uint32_t& po_out, uint32_t& cnt_out) const {
@@ -2931,7 +2950,22 @@ public:
         return {l2_off[i], l2_off[i + 1]};
     }
 
-    struct SeedHit { uint32_t qp; uint64_t km; uint32_t po; uint32_t cnt; uint32_t tot_cnt = 0; };
+    using Projection = SeedProjection<VernierIndex>;
+    struct SeedHit {
+        uint32_t qp, tot_cnt;
+        uint64_t km;
+        PostingList loci;
+        SeedHit(uint32_t q, uint64_t kmer, PostingList positions, uint32_t total = 0)
+            : qp(q), tot_cnt(total), km(kmer), loci(positions) {}
+    };
+    PostingList posting_data(size_t i, uint32_t count) const {
+        if (use_64bit_pos) return {reinterpret_cast<const uint8_t*>(postings64.data() + i), count, sizeof(uint64_t)};
+        return {reinterpret_cast<const uint8_t*>(postings32.data() + i), count, sizeof(uint32_t)};
+    }
+    uint64_t posting(const uint8_t* pos, size_t j) const {
+        const uint32_t width = use_64bit_pos ? sizeof(uint64_t) : sizeof(uint32_t);
+        return PostingList::read(pos + j * width, width);
+    }
 
     void lookup_syncmer_batch(
         const std::vector<std::pair<uint32_t, uint64_t>>& syncs,
@@ -2971,7 +3005,7 @@ public:
                         else {
                             uint32_t po = post_off.ptr[j];
                             if (genome.get_kmer(get_posting(po), k) == st[i].km) {
-                                hits.push_back({st[i].qp, st[i].km, po, post_off.ptr[j + 1] - po});
+                                hits.push_back({st[i].qp, st[i].km, posting_data(po, post_off.ptr[j + 1] - po)});
                                 break;
                             }
                         }
@@ -2995,7 +3029,7 @@ public:
                 uint64_t bit = 1ULL << cands[c].si;
                 if (found_mask & bit) continue;
                 if (genome.get_kmer(get_posting(cands[c].po), k) == cands[c].km) {
-                    hits.push_back({cands[c].qp, cands[c].km, cands[c].po, cands[c].cnt});
+                    hits.push_back({cands[c].qp, cands[c].km, posting_data(cands[c].po, cands[c].cnt)});
                     found_mask |= bit;
                 }
             }
@@ -3004,6 +3038,8 @@ public:
 
     // One read's seeds on their way from the seeding stage to the alignment stage.
     struct ReadSeeds {
+        const Projection* projection = nullptr;
+        ColdLists cold;
         std::string rc_seq;
         std::vector<uint8_t> qbuf[2];
         std::vector<std::pair<uint32_t, uint64_t>> syncs[2];
@@ -3016,7 +3052,7 @@ public:
     // Seeds of a group of reads, both strands. The bucket hash is strand-canonical, so a k-mer and its mirror image sit in
     // the same bucket and one bucket walk answers both. The five dependent memory reads of a look-up are issued as five
     // prefetched passes over the k-mers of all reads together, so their waits overlap.
-    void seed_reads(const std::string* const* seqs, size_t n_reads, ReadSeeds* rs) const {
+    void seed_reads(const std::string* const* seqs, size_t n_reads, ReadSeeds* rs, const Projection* projection = nullptr) const {
         struct Item { uint64_t km[2]; uint32_t qp[2]; uint32_t rd; };
         thread_local std::vector<Item> items;
         items.clear();
@@ -3026,6 +3062,7 @@ public:
             const uint32_t L = static_cast<uint32_t>(seq.size());
             x.hits[0].clear(); x.hits[1].clear(); x.syncs[0].clear(); x.syncs[1].clear();
             x.junc.clear();
+            x.projection = projection; x.cold.used = 0;
             if (L < uint32_t(k)) continue;
             revcomp_into(seq, x.rc_seq);
             x.qbuf[0].resize(L); x.qbuf[1].resize(L);
@@ -3035,7 +3072,8 @@ public:
                 x.qbuf[1][L - 1 - i] = (b < 4) ? static_cast<uint8_t>(3U - b) : b;
             }
             for (int d = 0; d < 2; ++d) x.packed[d].set_codes(x.qbuf[d].data(), L);
-            extract_syncmers_both(x.qbuf[0].data(), L, x.syncs[0], x.syncs[1]);
+            if (projection) projection->extract(x.qbuf[0].data(), L, x.syncs[0], x.syncs[1]);
+            else extract_syncmers_both(x.qbuf[0].data(), L, x.syncs[0], x.syncs[1]);
             const size_t ns = x.syncs[0].size();
             for (size_t i = 0; i < ns; ++i) {
                 const auto& f = x.syncs[0][i]; const auto& b = x.syncs[1][ns - 1 - i];
@@ -3052,6 +3090,20 @@ public:
         for (size_t base = 0; base < items.size(); base += PIPE) {
             const size_t m = std::min(PIPE, items.size() - base);
             const Item* it = items.data() + base;
+            if (projection) {
+                for (size_t i = 0; i < m; ++i) projection->prefetch(std::min(it[i].km[0], it[i].km[1]));
+                for (size_t i = 0; i < m; ++i) {
+                    ReadSeeds& x = rs[it[i].rd];
+                    PostingList lists[2]{};
+                    projection->lookup(it[i].km[0], it[i].km[1], x.cold, lists);
+                    const uint32_t tot = lists[0].count + lists[1].count;
+                    for (int d = 0; d < 2; ++d) if (lists[d].count) {
+                        __builtin_prefetch(lists[d].ptr, 0, 1);
+                        x.hits[d].push_back({it[i].qp[d], it[i].km[d], lists[d], tot});
+                    }
+                }
+                continue;
+            }
             for (size_t i = 0; i < m; ++i) {
                 const uint64_t h0 = mix64(it[i].km[0]), h1 = mix64(it[i].km[1]);
                 st[i].fp[0] = static_cast<uint8_t>(h0 >> 56); st[i].fp[1] = static_cast<uint8_t>(h1 >> 56);
@@ -3092,7 +3144,7 @@ public:
             for (size_t i = 0; i < m; ++i) {
                 ReadSeeds& x = rs[it[i].rd];
                 const uint32_t tot = found[i][0].cnt + found[i][1].cnt; // count of the k-mer on both strands of the genome
-                for (int d = 0; d < 2; ++d) if (found[i][d].cnt) x.hits[d].push_back({it[i].qp[d], it[i].km[d], found[i][d].po, found[i][d].cnt, tot});
+                for (int d = 0; d < 2; ++d) if (found[i][d].cnt) x.hits[d].push_back({it[i].qp[d], it[i].km[d], posting_data(found[i][d].po, found[i][d].cnt), tot});
             }
         }
         // Lines the anchor stage will read: genome around low-copy hits, posting lists and junction buckets of the rest.
@@ -3102,13 +3154,13 @@ public:
             std::reverse(x.hits[1].begin(), x.hits[1].end());
             for (int d = 0; d < 2; ++d) for (const auto& h : x.hits[d]) {
                 if (h.tot_cnt <= B_CACHE) {
-                    for (uint32_t j = 0; j < h.cnt; ++j) {
-                        const uint64_t rp = get_posting(h.po + j), a = rp - std::min<uint64_t>(rp, h.qp), b = std::min<uint64_t>(a + L, genome.total_len - 1);
+                    for (uint32_t j = 0; j < h.loci.count; ++j) {
+                        const uint64_t rp = h.loci[j], a = rp - std::min<uint64_t>(rp, h.qp), b = std::min<uint64_t>(a + L, genome.total_len - 1);
                         __builtin_prefetch(&genome.bits.ptr[a >> 5], 0, 1);
                         __builtin_prefetch(&genome.bits.ptr[b >> 5], 0, 1);
                     }
                 } else if (h.tot_cnt <= 256U && !use_64bit_pos) {
-                    for (uint32_t j = 16; j < h.cnt; j += 16) __builtin_prefetch(&postings32.ptr[h.po + j], 0, 1);
+                    for (uint32_t j = 16; j < h.loci.count; j += 16) __builtin_prefetch(h.loci.ptr + j * h.loci.stride, 0, 1);
                 }
             }
             if (junc_bkt.size() >= 2) for (uint32_t i = 0; i < x.syncs[0].size(); ++i) {
@@ -3175,7 +3227,7 @@ public:
                         else {
                             uint32_t po = post_off.ptr[j];
                             if (genome.get_kmer(get_posting(po), k) == st[i].km) {
-                                hits.push_back({st[i].qp, st[i].km, po, post_off.ptr[j + 1] - po});
+                                hits.push_back({st[i].qp, st[i].km, posting_data(po, post_off.ptr[j + 1] - po)});
                                 break;
                             }
                         }
@@ -3199,7 +3251,7 @@ public:
                 uint64_t bit = 1ULL << cands[c].si;
                 if (found_mask & bit) continue;
                 if (genome.get_kmer(get_posting(cands[c].po), k) == cands[c].km) {
-                    hits.push_back({cands[c].qp, cands[c].km, cands[c].po, cands[c].cnt});
+                    hits.push_back({cands[c].qp, cands[c].km, posting_data(cands[c].po, cands[c].cnt)});
                     found_mask |= bit;
                 }
             }
@@ -3252,7 +3304,7 @@ public:
                 if (++valid >= k) {
                     uint32_t qp = i - k + 1;
                     uint32_t po = 0, cnt = 0;
-                    if (lookup(kv, po, cnt)) hits.push_back({qp, kv, po, cnt});
+                    if (lookup(kv, po, cnt)) hits.push_back({qp, kv, posting_data(po, cnt)});
                 }
             }
         };
@@ -3272,7 +3324,7 @@ public:
             }
         }
 
-        for (auto& h : hits) if (h.tot_cnt == 0) h.tot_cnt = h.cnt;
+        for (auto& h : hits) if (h.tot_cnt == 0) h.tot_cnt = h.loci.count;
         std::sort(hits.begin(), hits.end(), [](const SeedHit& a, const SeedHit& b) { return a.tot_cnt < b.tot_cnt; });
 
         // 1. Emit 2-exon spliced anchor pairs from annotated junction syncmers with a dedicated budget
@@ -3321,8 +3373,8 @@ public:
             prev_tc = tc;
             if (tc <= B_CACHE) {
                 float w = static_cast<float>(std::max(0.5, log2G - log2_count(tc)));
-                for (uint32_t j = 0; j < h.cnt; ++j) {
-                    uint64_t rp = get_posting(h.po + j);
+                for (uint32_t j = 0; j < h.loci.count; ++j) {
+                    uint64_t rp = h.loci[j];
                     int64_t diag = int64_t(rp) - int64_t(h.qp);
                     bool dup = false;
                     for (const auto& ec : ext_cache) {
@@ -3369,7 +3421,7 @@ public:
                 }
             } else if (tc <= 256) {
                 reps.push_back(&h);
-                n_gen_anc += h.cnt;
+                n_gen_anc += h.loci.count;
             }
         }
         for (const Anchor& a : out) {
@@ -3380,7 +3432,7 @@ public:
         for (const SeedHit* h : reps) {
             const double wa = 1.0 + 0.12 * double(static_cast<float>(std::max(0.5, log2G - log2_count(h->tot_cnt))));
             wk.best_single = std::max(wk.best_single, double(k) * wa); wk.top_w = std::max(wk.top_w, wa);
-            wk.bases += uint64_t(h->cnt) * (uint64_t(k) + 2U);
+            wk.bases += uint64_t(h->loci.count) * (uint64_t(k) + 2U);
         }
         wk.n_junc = n_junc_anc; wk.n_gen = n_gen_anc;
     }
@@ -3388,7 +3440,8 @@ public:
     // Phase 2: write out repeat anchors. `bar` is a chain score below which no chain of this strand matters; a chain
     // scores at most (anchor bases) x (largest weight), so genome neighbourhoods holding fewer bases are dropped first.
     void build_anchors_repeats(
-        const std::vector<std::pair<uint32_t, uint64_t>>& syncs, AnchorWork& wk, double bar
+        const std::vector<std::pair<uint32_t, uint64_t>>& syncs, AnchorWork& wk, double bar,
+        const Projection* projection = nullptr
     ) const {
         std::vector<Anchor>& out = wk.out;
         const double log2G = std::log2(double(genome.total_len));
@@ -3401,7 +3454,7 @@ public:
         if (filter) {
             bins.init(genome.total_len, std::max<uint64_t>(500000ULL, gtf.p99_intron * 3ULL));
             for (const Anchor& a : out) bins.add(a.rpos, uint32_t(a.len) + 2U);
-            for (const SeedHit* h : wk.reps) for (uint32_t j = 0; j < h->cnt; ++j) bins.add(get_posting(h->po + j), uint32_t(k) + 2U);
+            for (const SeedHit* h : wk.reps) for (uint32_t j = 0; j < h->loci.count; ++j) bins.add(h->loci[j], uint32_t(k) + 2U);
             bins.finish(static_cast<uint32_t>(std::min<uint64_t>(need, 0xFFFFFFFFULL)));
             size_t nw = 0;
             for (size_t i = 0; i < out.size(); ++i) if (bins.kept(out[i].rpos)) out[nw++] = out[i];
@@ -3410,8 +3463,8 @@ public:
         const uint16_t kl = static_cast<uint16_t>(k);
         for (const SeedHit* h : wk.reps) {
             const float w = static_cast<float>(std::max(0.5, log2G - log2_count(h->tot_cnt)));
-            for (uint32_t j = 0; j < h->cnt; ++j) {
-                const uint64_t rp = get_posting(h->po + j);
+            for (uint32_t j = 0; j < h->loci.count; ++j) {
+                const uint64_t rp = h->loci[j];
                 if (!filter || bins.kept(rp)) out.push_back({h->qp, rp, kl, w});
             }
         }
@@ -3423,15 +3476,22 @@ public:
                 uint32_t dist = syncs[i + 1].first - syncs[i].first;
                 if (dist >= 8 && dist <= 48) {
                     uint64_t pk = mix64(syncs[i].second ^ mix64(syncs[i + 1].second));
-                    auto [lo, hi] = lookup_l2(pk);
+                    auto [lo, hi] = projection ? projection->pair_range(pk) : lookup_l2(pk);
                     if (hi > lo) {
                         uint64_t rpk = mix64(rc_kmer_bits(syncs[i + 1].second, k) ^ mix64(rc_kmer_bits(syncs[i].second, k)));
-                        auto [rlo, rhi] = lookup_l2(rpk);
+                        auto [rlo, rhi] = projection ? projection->pair_range(rpk) : lookup_l2(rpk);
                         uint32_t l2_tot = (hi - lo) + (rhi - rlo);
                         float w = static_cast<float>(std::max(0.5, log2G - std::log2(double(l2_tot))));
-                        for (uint32_t p = lo; p < hi; ++p) {
-                            out.push_back({syncs[i].first, l2_vals[p], uint16_t(k), w});
-                            out.push_back({syncs[i + 1].first, l2_vals[p] + dist, uint16_t(k), w});
+                        const uint64_t* vals;
+                        if (projection) {
+                            thread_local std::vector<uint64_t> pairs;
+                            pairs.resize(hi - lo);
+                            if (!projection->pair_positions(lo, hi, pairs.data())) continue;
+                            vals = pairs.data();
+                        } else vals = l2_vals.data() + lo;
+                        for (uint32_t p = 0; p < hi - lo; ++p) {
+                            out.push_back({syncs[i].first, vals[p], uint16_t(k), w});
+                            out.push_back({syncs[i + 1].first, vals[p] + dist, uint16_t(k), w});
                             n_l2_anc += 2;
                         }
                     }
@@ -3442,7 +3502,7 @@ public:
 
     // Places that agree longest with the read from each frequent seed on. Not needed when an ordinary seed already matches
     // the read from end to end: every other perfect place holds that seed too and is listed with it.
-    void add_frequent_anchors(const ReadSeeds& rs, uint32_t L, AnchorWork work[2]) const {
+    void add_frequent_anchors(const ReadSeeds& rs, uint32_t L, AnchorWork work[2], uint32_t* max_rep_dropped = nullptr) const {
         if (hv_keys.empty()) return;
         for (int d = 0; d < 2; ++d) for (const Anchor& a : work[d].out) if (a.len == L) return;
         const double log2G = std::log2(double(genome.total_len));
@@ -3450,20 +3510,27 @@ public:
         thread_local std::vector<Seen> seen[2];
         seen[0].clear(); seen[1].clear();
         uint64_t want[HV_BLOCKS];
-        for (int d = 0; d < 2; ++d) for (const auto& [qp, km] : rs.syncs[d]) {
+        for (int d = 0; d < 2; ++d) for (const auto& kv : rs.syncs[d]) {
+            const uint32_t qp = kv.first; const uint64_t km = kv.second;
             if (km != canon_kmer(km)) continue;                 // its mirror image is met on the other strand of the read
-            const uint64_t* it = std::lower_bound(hv_keys.data(), hv_keys.data() + hv_keys.size(), km);
-            if (it == hv_keys.data() + hv_keys.size() || *it != km) continue;
-            const size_t ki = static_cast<size_t>(it - hv_keys.data());
+            const size_t ki = rs.projection ? rs.projection->frequent_id(km) :
+                size_t(std::lower_bound(hv_keys.data(), hv_keys.data() + hv_keys.size(), km) - hv_keys.data());
+            if (ki == hv_keys.size() || hv_keys[ki] != km) continue;
             const uint64_t g0 = hv_off[ki], g1 = hv_off[ki + 1];
             const uint8_t* q = rs.qbuf[d].data() + qp + k;
             uint32_t m = 0; const uint32_t room = std::min<uint32_t>(L - qp - uint32_t(k), 32U * HV_BLOCKS);
             std::fill(want, want + HV_BLOCKS, 0ULL);
             for (; m < room && q[m] < 4; ++m) want[m >> 5] |= uint64_t(q[m]) << (62U - 2U * (m & 31U));
-            // Agreement of posting i with the read, up to n bases, and which way it differs after that.
-            auto agree = [&](uint64_t i, uint32_t n, int& side) -> uint32_t {
-                const uint64_t pos = hv_posting(i);
-                const bool rev = genome.get_kmer(pos, k) != km;
+            if (!m && g1 - g0 > MAX_COPIES) continue;   // all postings tie
+            // Agreement at a position, up to n bases, and which way it differs after that.
+            auto at = [&](uint64_t i) { return rs.projection ? rs.projection->repeat_position(i) : hv_posting(i); };
+            auto reversed = [&](uint64_t i, uint64_t pos) {
+                return rs.projection ? rs.projection->reverse(i) : genome.get_kmer(pos, k) != km;
+            };
+            int side = 0;
+            const auto agree = [&](uint64_t i, uint32_t n) -> uint32_t {
+                const uint64_t pos = at(i);
+                const bool rev = reversed(i, pos);
                 side = 0;
                 for (uint32_t b = 0; b * 32U < n; ++b) {
                     const uint64_t g = context(pos, rev, b), x = g ^ want[b];
@@ -3473,28 +3540,48 @@ public:
                 }
                 return n;
             };
-            int side = 0;
             uint64_t lo = g0, hi = g1;
+            if (rs.projection) rs.projection->narrow(lo, hi, want[0], m, [&](uint64_t i) { agree(i, m); return side < 0; });
             uint32_t best = 0;
-            while (lo < hi) { const uint64_t mid = lo + (hi - lo) / 2; best = std::max(best, agree(mid, m, side)); if (side < 0) lo = mid + 1; else hi = mid; }
-            // The longest agreement is at the insertion point or just before it, and all postings sharing it are neighbours.
-            if (lo < g1) best = std::max(best, agree(lo, m, side));
-            if (lo > g0) best = std::max(best, agree(lo - 1, m, side));
-            uint64_t a = lo, b = lo;
-            while (a > g0 && b - a <= MAX_COPIES && agree(a - 1, best, side) == best) --a;
-            while (b < g1 && b - a <= MAX_COPIES && agree(b, best, side) == best) ++b;
-            if (b - a > MAX_COPIES || b == a) continue;
+            while (lo < hi) {
+                const uint64_t mid = lo + (hi - lo) / 2;
+                best = std::max(best, agree(mid, m));
+                if (side < 0) lo = mid + 1; else hi = mid;
+            }
+            if (lo < g1) best = std::max(best, agree(lo, m));
+            if (lo > g0) best = std::max(best, agree(lo - 1, m));
+            // In suffix order the longest matches are contiguous around the
+            // insertion point. Double the reach, then bisect each boundary.
+            const auto extent = [&](bool left, uint64_t limit) {
+                if (!best) return limit;
+                auto matches = [&](uint64_t d) { return agree(left ? lo - d : lo + d - 1, best) == best; };
+                uint64_t end = 1;
+                while (end <= limit && matches(end)) end *= 2;
+                uint64_t n = end / 2;
+                end = std::min(end, limit + 1);
+                while (end > n + 1) {
+                    const uint64_t mid = (n + end) / 2;
+                    if (matches(mid)) n = mid; else end = mid;
+                }
+                return n;
+            };
+            const uint64_t left = extent(true, std::min<uint64_t>(lo - g0, MAX_COPIES + 1U));
+            const uint64_t a = lo - left, b = lo + extent(false, std::min<uint64_t>(g1 - lo, MAX_COPIES + 1U - left));
+            if (b - a > MAX_COPIES) { if (max_rep_dropped) *max_rep_dropped = std::max(*max_rep_dropped, uint32_t(k) + best); continue; }
+            if (b == a) continue;
             const float w = static_cast<float>(std::max(0.5, log2G - std::log2(double(b - a))));
             const uint32_t len = uint32_t(k) + best;
             for (uint64_t i = a; i < b; ++i) {
-                const uint64_t pos = hv_posting(i);
-                const bool rev = genome.get_kmer(pos, k) != km;
+                const uint64_t pos = at(i);
+                const bool rev = reversed(i, pos);
                 const int out_dir = rev ? 1 - d : d;
                 const uint32_t q0 = rev ? L - (qp + len) : qp;
                 const uint64_t r0 = rev ? pos - best : pos;
-                uint64_t loc = 0; const uint32_t cid = genome.global_to_chrom(pos, loc);
-                const uint64_t c_lo = genome.chroms[cid].offset, c_hi = c_lo + genome.chroms[cid].length;
-                if ((rev && pos < c_lo + best) || r0 + len > c_hi || genome.has_n(r0, len)) continue;
+                if (!rs.projection || !rs.projection->clear(i)) {
+                    uint64_t loc = 0; const uint32_t cid = genome.global_to_chrom(pos, loc);
+                    const uint64_t c_lo = genome.chroms[cid].offset, c_hi = c_lo + genome.chroms[cid].length;
+                    if ((rev && pos < c_lo + best) || r0 + len > c_hi || genome.has_n(r0, len)) continue;
+                }
                 const int64_t diag = int64_t(r0) - int64_t(q0);
                 bool dup = false;
                 for (const Seen& x : seen[out_dir]) if (x.diag == diag && x.q0 <= q0 && x.q1 >= q0 + len) { dup = true; break; }
@@ -4443,9 +4530,9 @@ static inline void bridge_local_gap_8mer(
     if (pq && n_present <= 256U && r_hi - r_lo < (1ULL << 30) && cpu_has_avx2() && !genome.has_n(r_lo, r_hi - r_lo)) {
         thread_local VfBridge vb;
         vb.hr.clear(); vb.hq.clear();
-        VfByteTab tab;
-        vf_byte_tables(dirty, present, tab);
-        const bool fits = vf_scan8_avx2(gbits, nbits, r_lo, r_hi - K8 + 1, tab, present, head.data(), next_pos.data(), 4096, vb.hr, vb.hq);
+        bool fits;
+        const VfTargets out{gbits, nbits, r_lo, r_hi - K8 + 1, present, head.data(), next_pos.data(), 4096, vb.hr, vb.hq};
+        fits = vf_has_vbmi() ? vf_scan8_vbmi(dirty, out) : vf_scan8_avx2(dirty, out);
         for (uint16_t k8 : dirty) { head[k8] = -1; present[k8 >> 6] = 0; }
         if (!fits || vb.hr.size() < 2) return;
         vf_merge_hits(vb);
@@ -4569,7 +4656,7 @@ static inline void bridge_local_gap_8mer(
             }
         }
         if (best_k != 0) bridge_arena.refs[0] = bridge_arena.refs[best_k];
-        bridge_arena.refs.resize(1);
+        bridge_arena.refs.erase(bridge_arena.refs.begin() + 1, bridge_arena.refs.end());
     }
     if (bridge_arena.refs.empty() || bridge_arena.refs[0].score < 22.0) return;
     const auto& bref = bridge_arena.refs[0];
@@ -5991,12 +6078,13 @@ static inline AlignmentResult align_read_fast(
     bool need_cigar = true,
     bool want_tx = true,
     double floor_sc = -1e18,
-    bool best_only = false
+    bool best_only = false,
+    const VernierIndex::Projection* projection = nullptr
 ) {
     if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2 || seq.size() < size_t(idx.k)) return AlignmentResult();
     thread_local VernierIndex::ReadSeeds rs;
     const std::string* one = &seq;
-    idx.seed_reads(&one, 1, &rs);
+    idx.seed_reads(&one, 1, &rs, projection);
     return align_seeded(seq, rs, idx, sm, protocol_strand, need_cigar, want_tx, floor_sc, best_only);
 }
 

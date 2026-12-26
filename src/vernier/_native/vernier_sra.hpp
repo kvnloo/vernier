@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <fstream>
 #include <sys/stat.h>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -200,6 +201,10 @@ struct SraLayout {
     bool has_read_len = false;
     bool has_read_type = false;
     std::vector<SraSegmentInfo> segments;
+    // Some kits write the cell barcode in several reads. They are handed on as one: whoever asks for segment `join_to` gets all of
+    // `join`, one after another.
+    int join_to = -1;
+    std::vector<int> join;
 };
 
 // Thread-local RAII VDB cursor. Open/close is serialized via VdbLib::open_mutex();
@@ -223,6 +228,9 @@ struct SraCursor {
     bool has_qual = false;
     int64_t first_row = 1;
     uint64_t num_spots = 0;
+    int join_to = -1;                                        // see SraLayout
+    std::vector<int> join;
+    void joined(const SraLayout& lay) { join_to = lay.join_to; join = lay.join; }
 
     SraCursor() = default;
     SraCursor(const SraCursor&) = delete;
@@ -376,7 +384,7 @@ struct SraCursor {
         const uint32_t* rl = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(rlb) + (rlboff >> 3));
         const uint32_t n_seg = std::min(n_rs, n_rl);
 
-        auto extract_seg = [&](int si, bool want_q, std::string& ds, std::string& dq) {
+        auto extract_one = [&](int si, bool want_q, std::string& ds, std::string& dq) {
             ds.clear();
             dq.clear();
             if (si < 0 || static_cast<uint32_t>(si) >= n_seg) return;
@@ -387,6 +395,18 @@ struct SraCursor {
             if (want_q && qptr && static_cast<uint64_t>(st) + static_cast<uint64_t>(ln) <= qual_len_tot) {
                 dq.assign(qptr + st, ln);
             }
+        };
+
+        auto extract_seg = [&](int si, bool want_q, std::string& ds, std::string& dq) {
+            if (si < 0 || si != join_to) { extract_one(si, want_q, ds, dq); return; }
+            std::string all_s, all_q;
+            for (int part : join) {
+                extract_one(part, want_q, ds, dq);
+                if (ds.empty()) { all_s.clear(); all_q.clear(); break; }     // without one part the others name no cell
+                all_s += ds; all_q += dq;
+            }
+            ds.swap(all_s); dq.swap(all_q);
+            if (dq.size() != ds.size()) dq.clear();
         };
 
         extract_seg(seg0, want_q0, s0, q0);
@@ -496,35 +516,188 @@ static inline SraLayout inspect_sra_layout(const std::string& path) {
         return lay;
     }
 
-    // 3+ non-empty segments (e.g., 10x I1[8 bp TECH] + R1[26-28 bp TECH] + R2[91 bp BIO], or I1+I2+R1+R2):
-    std::vector<SraSegmentInfo> bio, tech;
-    for (const auto& s : active) {
-        if ((s.read_type & 1u) != 0) bio.push_back(s);
-        else tech.push_back(s);
-    }
-    int s0 = -1, s1 = -1;
-    if (bio.size() == 2) {
-        s0 = static_cast<int>(bio[0].seg_idx);
-        s1 = static_cast<int>(bio[1].seg_idx);
-    } else if (bio.size() == 1 && !tech.empty()) {
-        auto best_t = std::max_element(tech.begin(), tech.end(), [](const SraSegmentInfo& a, const SraSegmentInfo& b) {
-            if (a.median_len != b.median_len) return a.median_len < b.median_len;
-            return a.seg_idx > b.seg_idx;
-        });
-        int a = static_cast<int>(best_t->seg_idx);
-        int b = static_cast<int>(bio[0].seg_idx);
-        s0 = std::min(a, b);
-        s1 = std::max(a, b);
-    } else {
-        auto sorted = active;
-        std::sort(sorted.begin(), sorted.end(), [](const SraSegmentInfo& a, const SraSegmentInfo& b) {
-            if (a.median_len != b.median_len) return a.median_len > b.median_len;
-            return a.seg_idx < b.seg_idx;
-        });
-        int a = static_cast<int>(sorted[0].seg_idx);
-        int b = static_cast<int>(sorted[1].seg_idx);
-        s0 = std::min(a, b);
-        s1 = std::max(a, b);
+    // Three or more reads per spot (sample indexes, barcodes, cDNA). The two longest are the pair to map: depositors label indexes
+    // "biological" and barcodes "technical" as they please, so labels are not used.
+    std::vector<SraSegmentInfo> sorted = active;
+    std::stable_sort(sorted.begin(), sorted.end(), [](const SraSegmentInfo& a, const SraSegmentInfo& b) { return a.median_len > b.median_len; });
+    const int s0 = static_cast<int>(std::min(sorted[0].seg_idx, sorted[1].seg_idx)), s1 = static_cast<int>(std::max(sorted[0].seg_idx, sorted[1].seg_idx));
+    // Join an extra segment E onto the barcode mate iff E is a genuine split-barcode plate part rather than a
+    // sample index (SI-TT/SI-GA/pooled I1):
+    //   1. When the two longest segments have equal median length (PE150 3-segment archives), pick tech vs cDNA by
+    //      lower 16-bp prefix uniqueness (barcode mate repeats cell barcodes), eliminating segment-order swap bias.
+    //   2. Mask adapter read-through at any offset by excluding frequent cDNA 12-mers (> max(30, 0.1% of sampled spots)).
+    //   3. Require split-plate effective diversity (values(E) >= 32, rejecting 1..16-sample indexes) and molecule-level
+    //      binding across far tiles (agree_mol >= 0.75 with >= 10 far-tile molecule pairs, or >= 2x excess co-occurrence
+    //      over marginal 1/values(E) on shallow streams).
+    {
+        const auto is_homopoly = [](const std::string& s) -> bool {
+            return s.empty() || s.find_first_not_of(s[0]) == std::string::npos;
+        };
+        const auto hash64_sv = [](std::string_view sv) -> uint64_t {
+            uint64_t h = 14695981039346656037ULL;
+            for (unsigned char c : sv) { h ^= c; h *= 1099511628211ULL; }
+            return h;
+        };
+        const auto mix64_u = [](uint64_t x) -> uint64_t {
+            x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+            x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+            return x ^ (x >> 31);
+        };
+        const auto enc12 = [](const char* p) -> uint32_t {
+            uint32_t v = 0;
+            for (int j = 0; j < 12; ++j) {
+                uint32_t b;
+                switch (p[j]) {
+                    case 'A': case 'a': b = 0; break;
+                    case 'C': case 'c': b = 1; break;
+                    case 'G': case 'g': b = 2; break;
+                    case 'T': case 't': b = 3; break;
+                    default: return UINT32_MAX;
+                }
+                v = (v << 2) | b;
+            }
+            return v;
+        };
+        int cdna_seg = static_cast<int>(sorted[0].seg_idx);
+        int tech = static_cast<int>(sorted[1].seg_idx);
+        size_t tech_med = sorted[1].median_len;
+        if (sorted[0].median_len == sorted[1].median_len) {
+            std::unordered_set<uint64_t> u0, u1;
+            const uint64_t step = std::max<uint64_t>(1ULL, cur.num_spots / 2000ULL);
+            std::string a, qa, b, qb;
+            for (uint64_t i = 0; i < cur.num_spots && u0.size() < 2000 && u1.size() < 2000; i += step) {
+                if (!cur.read_spot(cur.first_row + static_cast<int64_t>(i), cdna_seg, tech, false, false, a, qa, b, qb)) continue;
+                if (a.size() >= 16) u0.insert(hash64_sv(std::string_view(a.data(), 16)));
+                if (b.size() >= 16) u1.insert(hash64_sv(std::string_view(b.data(), 16)));
+            }
+            if (u0.size() < u1.size()) std::swap(cdna_seg, tech);
+        }
+        std::vector<int> parts{tech};
+        constexpr uint64_t N_TILES = 64ULL, MAX_SPOTS = 131072ULL;
+        constexpr uint8_t MIN_TILE_GAP = 4U;
+        const uint64_t want = std::min<uint64_t>(cur.num_spots, MAX_SPOTS);
+        const uint64_t n_tiles = (want >= N_TILES) ? N_TILES : 1ULL;
+        const uint64_t per_tile = std::max<uint64_t>(1ULL, want / n_tiles);
+        std::vector<int64_t> rids;
+        std::vector<uint8_t> tile_of;
+        rids.reserve(static_cast<size_t>(per_tile * n_tiles));
+        tile_of.reserve(static_cast<size_t>(per_tile * n_tiles));
+        for (uint64_t ti = 0; ti < n_tiles; ++ti) {
+            const int64_t base_r = cur.first_row + static_cast<int64_t>((ti * cur.num_spots) / n_tiles);
+            const int64_t next_r = (ti + 1 < n_tiles)
+                ? (cur.first_row + static_cast<int64_t>(((ti + 1) * cur.num_spots) / n_tiles))
+                : (cur.first_row + static_cast<int64_t>(cur.num_spots));
+            const int64_t end_r = std::min<int64_t>(next_r, base_r + static_cast<int64_t>(per_tile));
+            for (int64_t rid = base_r; rid < end_r; ++rid) { rids.push_back(rid); tile_of.push_back(static_cast<uint8_t>(ti)); }
+        }
+        const size_t n_samp = rids.size();
+
+        std::unordered_set<uint32_t> bad12;
+        {
+            std::unordered_map<uint32_t, uint32_t> km_cnt;
+            km_cnt.reserve(65536);
+            size_t n_km = 0;
+            std::string a, qa, b, qb;
+            const size_t k_stride = std::max<size_t>(1, n_samp / 32768);
+            for (size_t i = 0; i < n_samp; i += k_stride) {
+                if (!cur.read_spot(rids[i], cdna_seg, -1, false, false, a, qa, b, qb) || a.size() < 24) continue;
+                ++n_km;
+                const size_t lim = std::min<size_t>(a.size() - 12, 48);
+                uint32_t seen_r[32]; size_t ns = 0;
+                for (size_t p = 0; p <= lim && ns < 32; p += 2) {
+                    const uint32_t code = enc12(a.data() + p);
+                    if (code == UINT32_MAX) continue;
+                    bool dup = false;
+                    for (size_t j = 0; j < ns; ++j) if (seen_r[j] == code) { dup = true; break; }
+                    if (!dup) { seen_r[ns++] = code; km_cnt[code]++; }
+                }
+            }
+            const uint32_t thr = std::max<uint32_t>(30U, static_cast<uint32_t>(n_km / 1000));
+            for (const auto& [code, cnt] : km_cnt) if (cnt > thr) bad12.insert(code);
+        }
+
+        std::vector<uint64_t> h_tech(n_samp, 0ULL), h_c24(n_samp, 0ULL);
+        std::vector<uint8_t> valid_tc(n_samp, 0U);
+        std::unordered_map<uint64_t, uint32_t> tech_cnt, c24_cnt;
+        tech_cnt.reserve(n_samp); c24_cnt.reserve(n_samp);
+        size_t n_valid = 0;
+        {
+            std::string a, qa, b, qb;
+            for (size_t i = 0; i < n_samp; ++i) {
+                if (!cur.read_spot(rids[i], tech, cdna_seg, false, false, a, qa, b, qb)) continue;
+                if (a.size() < tech_med || is_homopoly(a) || a.find('N') != std::string::npos) continue;
+                if (b.size() < 24 || b.find('N', 0) < 24) continue;
+                std::string_view c24(b.data(), 24);
+                bool homo = true;
+                for (size_t j = 1; j < 24; ++j) if (c24[j] != c24[0]) { homo = false; break; }
+                if (homo) continue;
+                bool has_bad = false;
+                if (!bad12.empty()) {
+                    const size_t lim = std::min<size_t>(b.size() - 12, 48);
+                    for (size_t p = 0; p <= lim; ++p) {
+                        const uint32_t code = enc12(b.data() + p);
+                        if (code != UINT32_MAX && bad12.count(code)) { has_bad = true; break; }
+                    }
+                }
+                if (has_bad) continue;
+                const uint64_t ht = hash64_sv(a), hc = hash64_sv(c24);
+                h_tech[i] = ht; h_c24[i] = hc; valid_tc[i] = 1U; ++n_valid;
+                tech_cnt[ht]++; c24_cnt[hc]++;
+            }
+        }
+        const uint32_t max_c24 = std::max<uint32_t>(8U, static_cast<uint32_t>(n_valid / 1000));
+        const uint32_t max_tech = std::max<uint32_t>(16U, static_cast<uint32_t>(n_valid / 500));
+        for (size_t i = 0; i < n_samp; ++i) {
+            if (valid_tc[i] && (c24_cnt[h_c24[i]] > max_c24 || tech_cnt[h_tech[i]] > max_tech)) valid_tc[i] = 2U;
+        }
+        tech_cnt.clear(); c24_cnt.clear();
+
+        for (size_t k = 2; k < sorted.size(); ++k) {
+            std::unordered_map<uint64_t, double> seen;
+            struct MolObs { uint8_t first_tile, last_tile; uint16_t count; uint64_t first_e, last_e; };
+            std::unordered_map<uint64_t, MolObs> by_mol;
+            std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint64_t>> by_tech;
+            by_mol.reserve(n_valid);
+            double n_e = 0.0;
+            std::string a, qa, b, qb;
+            const int seg_k = static_cast<int>(sorted[k].seg_idx);
+            for (size_t i = 0; i < n_samp; ++i) {
+                if (!cur.read_spot(rids[i], seg_k, -1, false, false, a, qa, b, qb) || is_homopoly(a) || a.find('N') != std::string::npos) continue;
+                const uint64_t he = hash64_sv(a);
+                seen[he] += 1.0; n_e += 1.0;
+                if (valid_tc[i] == 1U) {
+                    const uint64_t mk = mix64_u(h_tech[i] ^ mix64_u(h_c24[i]));
+                    auto it = by_mol.find(mk);
+                    if (it == by_mol.end()) by_mol.emplace(mk, MolObs{tile_of[i], tile_of[i], 1, he, he});
+                    else { it->second.last_tile = tile_of[i]; it->second.last_e = he; if (it->second.count < 65535) ++it->second.count; }
+                    if (by_tech.size() < 32768 || by_tech.count(h_tech[i])) by_tech[h_tech[i]][he]++;
+                }
+            }
+            double same = 0.0; for (const auto& [v, c] : seen) same += c * (c - 1.0);
+            const double values = same > 0.0 ? n_e * (n_e - 1.0) / same : n_e;
+            if (n_e < 200.0 || values < 32.0) continue;
+            uint64_t mol_tot = 0, mol_same = 0, any_tot = 0, any_same = 0;
+            for (const auto& [mk, mo] : by_mol) {
+                if (mo.count >= 2) { ++any_tot; if (mo.first_e == mo.last_e) ++any_same; }
+                if (mo.last_tile >= mo.first_tile + MIN_TILE_GAP) { ++mol_tot; if (mo.first_e == mo.last_e) ++mol_same; }
+            }
+            uint64_t t_tot = 0, t_same = 0;
+            for (const auto& [tk, emap] : by_tech) {
+                uint64_t sum = 0, sq = 0;
+                for (const auto& [ev, c] : emap) { sum += c; sq += c * (c - 1) / 2; }
+                if (sum >= 2) { t_tot += sum * (sum - 1) / 2; t_same += sq; }
+            }
+            const double agree_tech = (t_tot >= 20) ? (double(t_same) / double(t_tot)) : 0.0;
+            if (mol_tot >= 10) {
+                if (double(mol_same) / double(mol_tot) < 0.75) continue;
+            } else if (any_tot >= 10) {
+                if (double(any_same) / double(any_tot) < 0.75) continue;
+            } else {
+                if (!(t_tot >= 20 && agree_tech * values >= 2.0)) continue;
+            }
+            parts.push_back(seg_k);
+        }
+        if (parts.size() > 1) { std::sort(parts.begin(), parts.end()); lay.join_to = tech; lay.join = parts; }
     }
     lay.is_paired = true;
     lay.seg0_idx = s0;

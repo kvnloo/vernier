@@ -93,7 +93,6 @@ class ChemistrySpec:
     map_rates: list[float] = field(default_factory=list)
     cdna_median_len: int = 0
     cdna_min_block_const_run: int = 0
-    ambiguous_no_cb: bool = False
 
     def __post_init__(self) -> None:
         # Reads are matched in the T alphabet, so anchors from a seqspec or saved layout must be too.
@@ -389,105 +388,64 @@ def _cross_locus_agreement_combinatorial_lobo(
     return ag_lobo if any_ok else None
 
 
-def _trim_umi_span_pcr_dup(
-    st_cb: Sequence[str],
-    st_cdna: Sequence[str],
-    cb_spans: Sequence[tuple[int, int]],
-    u0: int,
-    u1: int,
-) -> tuple[int, int]:
-    """Trim a candidate UMI span [u0, u1) from first principles using same-molecule PCR-duplicate
-    agreement A_dup(t) (conditioned on same CB + same cDNA locus + same 4-bp UMI anchor adjacent to CB).
+def _non_acgt_share(seqs: Sequence[str], length: int) -> np.ndarray:
+    """Share of reads without a base at each position."""
+    n = max(1, len(seqs))
+    return np.array([sum(1 for x in seqs if len(x) > p and x[p] not in "ACGT") / n for p in range(length)], dtype=np.float64)
 
-    A true UMI base is reproducible across PCR duplicates of the same molecule (A_dup ~ 0.95-1.00)
-    yet independent across different molecules of the same cell (A_cell ~ 0.25). On untrimmed
-    101-151 bp R1 reads sequenced on 2-color SBS platforms (e.g. NovaSeq), poly-T homopolymer
-    de-phasing keeps positional entropy H(t) near 1.9 bits past the UMI end while collapsing
-    PCR-duplicate reproducibility A_dup(t) to ~0.35-0.55 at the exact base where the UMI ends.
-    """
-    span_len = u1 - u0
-    if span_len <= 6 or not cb_spans:
-        return u0, u1
-    cb_min, cb_max = cb_spans[0][0], cb_spans[-1][1]
-    grow_right = (u0 >= cb_max) or (abs(u0 - cb_max) <= abs(u1 - cb_min))
 
-    bkt: dict[tuple[str, str, str], list[str]] = defaultdict(list)
-    for x, y in zip(st_cb, st_cdna):
-        if len(x) < u1 or len(y) < 30:
+def _umi_end(st_cb: Sequence[str], cb_spans: Sequence[tuple[int, int]], u0: int, u1: int) -> tuple[int, int] | None:
+    """Where a UMI [u0, u1) beside the barcode ends, by copies of one molecule; None when there are too few to tell."""
+    if u1 - u0 <= 8:
+        return u0, u1
+    rightward = u0 >= cb_spans[-1][1]
+    order = list(range(u0, u1)) if rightward else list(range(u1 - 1, u0 - 1, -1))
+    dead = _non_acgt_share(st_cb, u1)
+    near = [p for p in order if dead[p] < 0.5][:8]
+    if not near:
+        return u0, u1
+    last: dict[str, str] = {}
+    reads: dict[str, int] = {}
+    keys: dict[str, int] = {}
+    same, pairs = np.zeros(len(order)), np.zeros(len(order))
+    use = np.zeros((4, len(order)))
+    for x in st_cb:
+        if len(x) < u1:
             continue
-        cb_s = "".join(x[a:b] for a, b in cb_spans)
-        if "N" in cb_s:
+        cell = "".join(x[a:b] for a, b in cb_spans)
+        key = cell + "".join(x[p] for p in near)
+        if "N" in key:
             continue
-        loc_s = y[8:28]
-        if "N" in loc_s:
-            continue
-        u_seed = x[u0 : u0 + 4] if grow_right else x[u1 - 4 : u1]
-        if "N" in u_seed:
-            continue
-        bkt[(cb_s, loc_s, u_seed)].append(x)
+        reads[cell] = reads.get(cell, 0) + 1
+        keys[cell] = keys.get(cell, 0) + (key not in last)
+        for k, p in enumerate(order):
+            b = "ACGT".find(x[p])
+            if b >= 0:
+                use[b, k] += 1.0
+        if key in last:
+            y = last[key]
+            same += [x[p] == y[p] != "N" for p in order]
+            pairs += [x[p] != "N" != y[p] for p in order]
+        last[key] = x
+    chance = ((use / np.maximum(use.sum(axis=0), 1.0)) ** 2).sum(axis=0)
+    room = 1.0 / max(1e-12, float(np.prod([max(0.25, float(chance[order.index(p)])) for p in near])))
+    true = float(pairs.max())
+    for n_reads, n_keys in zip(reads.values(), keys.values()):
+        molecules = -room * math.log(max(1e-12, 1.0 - n_keys / room))
+        true -= n_reads * max(0.0, 1.0 - n_keys / molecules)
+    if true < 20:
+        return None
+    true /= float(pairs.max())
+    n = next((k for k in range(8, len(order)) if pairs[k] >= 20 and same[k] < (chance[k] + true * (1.0 - chance[k]) / 2.0) * pairs[k]), len(order))
+    while n > 1 and dead[order[n - 1]] >= 0.5:
+        n -= 1
+    return (u0, u0 + n) if rightward else (u1 - n, u1)
 
-    same = np.zeros(span_len, dtype=np.float64)
-    tot = np.zeros(span_len, dtype=np.float64)
-    n_pairs = 0
-    for xs in bkt.values():
-        if len(xs) < 2:
-            continue
-        m = min(len(xs), 10)
-        for i in range(m):
-            for j in range(i + 1, m):
-                a, b = xs[i], xs[j]
-                n_pairs += 1
-                for k in range(span_len):
-                    ca, cb_c = a[u0 + k], b[u0 + k]
-                    if ca in "ACGT" and cb_c in "ACGT":
-                        tot[k] += 1.0
-                        if ca == cb_c:
-                            same[k] += 1.0
-                if n_pairs >= 4000:
-                    break
-            if n_pairs >= 4000:
-                break
-        if n_pairs >= 4000:
-            break
 
-    if n_pairs < 20:
-        return u0, u1
-    a_dup = np.where(tot > 0, same / np.maximum(1.0, tot), np.nan)
-    if grow_right:
-        w0, w1 = 4, min(span_len, 8)
-        obs_win = a_dup[w0:w1][tot[w0:w1] > 0]
-        if obs_win.size == 0:
-            return u0, u1
-        hi = float(np.median(obs_win))
-        if hi < 0.70:
-            return u0, u1
-        thr = max(0.55, 0.5 * (0.25 + hi))
-        last_good = 4
-        for k in range(4, span_len):
-            if tot[k] <= 0:
-                continue
-            if a_dup[k] >= thr:
-                last_good = k + 1
-            else:
-                break
-        return u0, u0 + last_good
-    w0, w1 = max(0, span_len - 8), span_len - 4
-    obs_win = a_dup[w0:w1][tot[w0:w1] > 0]
-    if obs_win.size == 0:
-        return u0, u1
-    hi = float(np.median(obs_win))
-    if hi < 0.70:
-        return u0, u1
-    thr = max(0.55, 0.5 * (0.25 + hi))
-    last_good = span_len - 4
-    for k in range(span_len - 5, -1, -1):
-        if tot[k] <= 0:
-            continue
-        if a_dup[k] >= thr:
-            last_good = k
-        else:
-            break
-    return u0 + last_good, u1
+
+def _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, u0: int, u1: int) -> tuple[int, int]:
+    del st_cdna
+    return _umi_end(st_cb, cb_spans, u0, u1) or (u0, u1)
 
 
 def _detect_conserved_motifs(seqs: Sequence[str], k: int = 10, min_frac: float = 0.20):
@@ -547,6 +505,33 @@ def _beyond_chance(same: np.ndarray, pairs: np.ndarray, bases: np.ndarray) -> np
     return 0.25 + 0.75 * beyond
 
 
+def _without_read_through(cb_seqs: Sequence[str], cdna_seqs: Sequence[str], L: int, k: int = 12):
+    """Reads without an abundant sequence that sits at no fixed place.
+
+    A linker lies at one offset, or at a few where beads are staggered. An adapter read after a short insert starts anywhere, and
+    such reads agree with each other better than reads of one cell do. Only where a barcode (36 bases at most) can lie: farther on,
+    behind barcode and UMI, a read may hold what it likes. Kept whole when most reads would go.
+    """
+    L = min(L, 36)
+    n = min(len(cb_seqs), len(cdna_seqs))
+    at: dict[str, Counter] = defaultdict(Counter)
+    for s in cb_seqs[:10000]:
+        for p in range(min(L, len(s)) - k + 1):
+            at[s[p : p + k]][p] += 1
+    few = max(20, min(n, 10000) // 200)
+    wandering = set()
+    for word, places in at.items():
+        total = sum(places.values())
+        if total >= few and max(map(word.count, "ACGT")) <= k - 3 and total * total > 4 * sum(c * c for c in places.values()):
+            wandering.add(word)
+    if not wandering:
+        return cb_seqs, cdna_seqs
+    kept = [i for i in range(n) if not any(cb_seqs[i][p : p + k] in wandering for p in range(min(L, len(cb_seqs[i])) - k + 1))]
+    if 2 * len(kept) <= n:
+        return cb_seqs, cdna_seqs
+    return [cb_seqs[i] for i in kept], [cdna_seqs[i] for i in kept]
+
+
 def _cross_locus_agreement(
     cb_seqs: Sequence[str],
     cdna_seqs: Sequence[str],
@@ -561,7 +546,8 @@ def _cross_locus_agreement(
     Agreement is counted beyond the chance of the same pairs (Cohen's kappa, see _beyond_chance). W starts as eight bases on
     which more reads agree than chance allows and then grows to the whole barcode (see _settle).
     """
-    var_pos = [i for i in range(L) if H[i] >= 1.2]
+    dead_n = _non_acgt_share(cb_seqs[:10000], L)
+    var_pos = [i for i in range(L) if H[i] >= 1.2 and dead_n[i] < 0.50]
     if len(var_pos) < anchor_win:
         res0 = np.full(L, 0.25)
         return (res0, 0) if return_stats else res0
@@ -570,6 +556,7 @@ def _cross_locus_agreement(
     full_mat = None
     if len(valid_rows) == len(cb_seqs) and cb_seqs:
         full_mat = np.frombuffer("".join(valid_rows).encode("ascii"), dtype=np.uint8).reshape(len(cb_seqs), L)
+    lean = np.array([max(c.count(b) for b in "ACGT") / max(1, len(c) - c.count("N")) for c in ("".join(s[p] for s in valid_rows[:10000]) for p in range(L))]) if valid_rows else np.zeros(L)
 
     def _pair_agree_and_counts(pairs_list: list[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray]:
         if full_mat is not None:
@@ -585,12 +572,23 @@ def _cross_locus_agreement(
         bases = np.array([(valid & (a1 == x)).sum(axis=0) + (valid & (a2 == x)).sum(axis=0) for x in _ACGT], dtype=np.float64)
         return _beyond_chance(same, vc, bases), vc
 
-    def _pair_alike(pairs_list: list[tuple[int, int]], cols: list[int]) -> np.ndarray:
-        """Share of these positions at which the two reads of each pair agree."""
-        if full_mat is None:
-            return np.array([sum(cb_seqs[a][p] == cb_seqs[b][p] for p in cols) / len(cols) for a, b in pairs_list])
+    def _are_copies(pairs_list: list[tuple[int, int]], cols: list[int]) -> np.ndarray:
+        """Which pairs sharing a barcode are copies of one molecule? Two molecules of a cell may agree on clonal cDNA
+        behind a TSO, but not on eight contiguous non-leaning UMI bases."""
+        if not pairs_list or not cols:
+            return np.zeros(len(pairs_list), dtype=bool)
+        cols = [p for p in cols if lean[p] <= 0.5] or cols
         ix = np.array(pairs_list)
-        return (full_mat[ix[:, 0]][:, cols] == full_mat[ix[:, 1]][:, cols]).mean(axis=1)
+        if full_mat is not None:
+            a, b = full_mat[ix[:, 0]][:, cols], full_mat[ix[:, 1]][:, cols]
+        else:
+            a, b = (np.array([[ord(cb_seqs[r][p]) for p in cols] for r in ix[:, k]], dtype=np.uint8) for k in (0, 1))
+        known = (a != 78) & (b != 78)
+        other = ((a != b) & known).astype(np.int32)
+        most = 1.0 - other.sum(axis=1) / np.maximum(known.sum(axis=1), 1) >= 0.8125
+        w = min(8, len(cols))
+        run = np.pad(np.cumsum(other, axis=1), ((0, 0), (1, 0)))
+        return most & ((run[:, w:] - run[:, :-w]).max(axis=1) < 0.375 * w)
 
     evidence = [0]
     starved: list[tuple[np.ndarray, int]] = []               # sets that too few pairs of reads share, with their number
@@ -649,8 +647,8 @@ def _cross_locus_agreement(
         # Fragments of one molecule start at different places of its cDNA, yet agree on everything, UMI included: they are not
         # two molecules of a cell.
         outside = [p for p in var_pos if p not in set(cond_pos)]
-        alike = _pair_alike(prs, outside) if prs and outside else np.zeros(len(prs))
-        own = [x for x, f in zip(prs, alike) if f < 0.8125][:4000]          # midway between two UMIs (a quarter) and one, and one
+        copies = _are_copies(prs, outside) if prs and outside else np.zeros(len(prs), dtype=bool)
+        own = [x for x, cp in zip(prs, copies) if not cp][:4000]
         evidence[0] = len(own)
         if not copies_too:
             prs = own
@@ -715,7 +713,7 @@ def _cross_locus_agreement(
         while held.tobytes() not in tried:
             tried.add(held.tobytes())
             inside = np.flatnonzero(held).tolist()
-            if not 5 <= len(inside) <= 36:
+            if not 2 <= len(inside) <= 36:
                 break
             rest = [_agree_given([p for p in inside if p != q]) for q in inside]
             whole = _agree_given(inside)
@@ -730,11 +728,11 @@ def _cross_locus_agreement(
             if keep.sum() == held.sum():
                 stable = (agree, n_own, held)
             # A few bases of a barcode do not name one cell where cells are many, or where its halves come from small pools:
-            # the other bases then agree less, but more than chance and more than the rest of the read.
+            # the other bases then agree less, but more than the rest of the read, and more than chance would show in any of L bases.
             out = var_set & ~held
             add = np.zeros(L, dtype=bool)
             if out.any():
-                linked = max(0.25 + 4.0 * math.sqrt(0.1875 / whole[2]), 0.5 * (0.25 + float(np.sort(agree[out])[-8:].mean())))
+                linked = max(0.25 + 2.0 * math.sqrt(math.log(L) * 0.1875 / whole[2]), 0.5 * (0.25 + float(np.sort(agree[out])[-8:].mean())))
                 add = out & (agree > linked)
             held = held | add if add.any() else keep
         if stable is None and held.sum() > 36:               # agrees on and on: sequence, not a barcode
@@ -743,108 +741,118 @@ def _cross_locus_agreement(
                 return whole[0], evidence[0], held
         return stable
 
+    def _no_longer_than_a_barcode(ag: np.ndarray, n_own: int, held: np.ndarray) -> tuple[np.ndarray, int, np.ndarray]:
+        """Leave out stretches longer than any barcode (36 bases): sequence that a cell's reads share (e.g. clonal 5' cDNA)."""
+        same = np.flatnonzero(held | (ag > _halfway(ag[var_pos])))
+        name, long = held.copy(), np.zeros(L, dtype=bool)
+        for run in np.split(same, np.flatnonzero(np.diff(same) > 4) + 1):
+            if len(run) > 36:
+                long[run] = True
+        name &= ~long
+        if not long.any() or name.sum() < anchor_win:
+            return ag, n_own, held
+        alone = _agree_given(np.flatnonzero(name).tolist())
+        return (ag, n_own, held) if alone is None else (np.where(long, 0.25, alone[0]), evidence[0], name)
+
+    def _others_random(held: np.ndarray) -> bool:
+        """Is at least one variable stretch beside the barcode written at random, as a UMI is?"""
+        if full_mat is None:
+            return True
+        free = var_set & ~held
+        runs = []
+        at = np.flatnonzero(held)
+        for step in (1, -1):
+            for p in at + step:
+                run = []
+                while 0 <= p < L and free[p]:
+                    run.append(int(p))
+                    p += step
+                if len(run) >= 4:
+                    runs.append(sorted(run))
+        if not runs:
+            return True
+        judged = False
+        any_rand = False
+        for run in runs:
+            # Test the immediately adjacent <=8 bases beside the barcode so a truncated half-barcode followed by
+            # remaining barcode + UMI (e.g. [9..25]) is not masked as unique by the trailing UMI bases.
+            chk_run = (run[:8] if run[0] > at[-1] else run[-8:]) if len(run) > 8 else run
+            sub = full_mat[:n_rows]
+            rows = np.flatnonzero(~(sub[:, chk_run] == 78).any(axis=1))
+            sub = sub[rows]
+            if len(sub) < 20:
+                continue
+            use = np.stack([(sub[:, chk_run] == b).mean(axis=0) for b in _ACGT])
+            rare = np.prod([np.select([sub[:, p] == b for b in _ACGT], list(use[:, j]), 0.0) for j, p in enumerate(chk_run)], axis=0)
+            m = int(min(len(sub), 1.0 / max(float(np.median(rare)), 1e-12)))
+            sub, rare = sub[:m], rare[:m]
+            if m < 20:
+                continue
+            judged = True
+            order = np.lexsort([sub[:, p] for p in chk_run])
+            key = sub[order][:, chk_run]
+            starts = np.flatnonzero(np.r_[True, (key[1:] != key[:-1]).any(axis=1)])
+            size = np.diff(np.r_[starts, m])
+            own, first, many = np.arange(m), np.repeat(starts, size), np.repeat(size, size)
+            other = first + (own - first + (many + 1) // 2) % many
+            far = [a != b and _is_diff_locus(cdna_seqs[rows[order[a]]], cdna_seqs[rows[order[b]]]) for a, b in zip(own, other)]
+            shared, chance = float(np.mean(far)), float((1.0 - np.exp(-m * rare)).mean())
+            if 2.0 * (shared - chance) <= 1.0 - chance:
+                any_rand = True
+                continue
+            both = np.unique(np.hstack([sub[:, chk_run], sub[:, at]]), axis=0, return_index=True)[1]
+            sub, rare, n = sub[both], rare[both], len(both)
+            starts = np.flatnonzero(np.r_[True, (sub[1:, chk_run] != sub[:-1, chk_run]).any(axis=1)])
+            size = np.diff(np.r_[starts, n])
+            first, many = np.repeat(starts, size), np.repeat(size, size)
+            other = first + (np.arange(n) - first + (many + 1) // 2) % many
+            apart = int(((sub[:, at] != sub[other][:, at]).mean(axis=1) > 0.375).sum())
+            due = float((1.0 - np.exp(-n * rare)).sum())
+            is_rand = apart <= due + math.sqrt(2.0 * math.log(n) * max(due, 1.0))
+            if not is_rand and len(run) <= 24:
+                return False
+            if is_rand:
+                any_rand = True
+        return any_rand or (not judged)
+
     ranked = sorted(((_shared_beyond_chance(w), tuple(-p for p in w), w) for w in cand_windows), reverse=True)
     best_key: tuple[int, int, float, int] | None = None
     best_agree, best_pairs, best_held = flat, 0, None
-    for copies_too in (False, True):                         # a read without UMI holds a barcode and nothing to tell copies by
-        # Barcodes made of two halves from small pools: either half alone holds together, so windows across both start apart.
+    for copies_too in (False, True):
         covered: dict[int, set[int]] = {1: set(), 2: set()}
+        no_barcode: list[set[int]] = []
         for excess, _, win_t in ranked:
             done = covered[win_t[1] - win_t[0]]
-            if excess <= 0.0 or any(p in done for p in win_t):
+            if excess <= 0.0 or any(p in done for p in win_t) or any(x.issuperset(win_t) for x in no_barcode):
                 continue
             done.update(win_t)
             res = _settle(win_t)
             if res is None:
                 continue
-            ag, n_own, held = res
-            done.update(np.flatnonzero(held).tolist())
-            # An untrimmed read holds other things that agree, such as the start of its cDNA. A barcode is short and has its UMI
-            # at its side; among several, the one that agrees best.
+            ag, n_own, held = _no_longer_than_a_barcode(*res)
             at = np.flatnonzero(held)
             bounded = len(at) <= 36
-            free = var_set & ~held
+            free = var_set & ~held & (ag < _halfway(ag[var_pos]))
             umi = bounded and any(
                 free[p + 1 : p + 5].sum() == 4 or (p >= 4 and free[p - 4 : p].all()) for p in at
             )
+            if not copies_too and (not umi or not _others_random(held)):
+                continue
+            if umi:
+                done.update(at.tolist())
+            else:
+                no_barcode.append(set(at.tolist()))
             kappa2 = np.sort(((ag[var_pos] - 0.25) / 0.75) ** 2)[::-1]
             key = (int(umi), int(bounded), float(kappa2[: 2 * anchor_win].sum()), n_own)
             if best_key is None or key > best_key:
-                    best_key, best_agree, best_pairs, best_held = key, ag, n_own, held
+                best_key, best_agree, best_pairs, best_held = key, ag, n_own, held
         if best_key is not None:
-            # Verify Pass 1 (copies_too=False) did not discard all true same-cell pairs of a UMI-free library (e.g. 10x scATAC,
-            # where pairs from one cell agree across the whole barcode and only cross-cell half-barcode collisions remain).
-            if not copies_too and best_key[0] == 1 and best_held is not None:
-                starved_n = len(starved)
-                copies_too = True
-                res2 = _settle(tuple(np.flatnonzero(best_held).tolist()))
-                copies_too = False
-                del starved[starved_n:]
-                if res2 is not None:
-                    ag2, _, held2 = res2
-                    at2 = np.flatnonzero(held2)
-                    free2 = var_set & ~held2
-                    umi2 = len(at2) <= 36 and any(
-                        free2[p + 1 : p + 5].sum() == 4 or (p >= 4 and free2[p - 4 : p].all()) for p in at2
-                    )
-                    if not umi2 and len(at2) <= 36 and int(held2.sum()) > int(best_held.sum()):
-                        # Only two physical causes merge `free` into `best_held` when alike pairs are kept:
-                        # (H1) sheared fragments of one RNA molecule sharing CB+UMI (cDNA reads overlap on that transcript),
-                        # or (H0) a UMI-free cell barcode whose reads come from unrelated genomic loci across the genome.
-                        h2_pos = at2.tolist()
-                        n_same, n_same_ov = 0, 0
-                        for items in _groups_sharing(h2_pos):
-                            chosen = [items[0]]
-                            for idx_r in items[1:12]:
-                                c_s = cdna_seqs[idx_r]
-                                if all(_is_diff_locus(c_s, cdna_seqs[c0]) for c0 in chosen):
-                                    chosen.append(idx_r)
-                                    if len(chosen) >= 6:
-                                        break
-                            if len(chosen) < 2:
-                                continue
-                            ksets = [
-                                {cdna_seqs[i_c][j : j + 12] for j in range(0, len(cdna_seqs[i_c]) - 11, 2)}
-                                for i_c in chosen
-                            ]
-                            for ia in range(len(ksets)):
-                                for ib in range(ia + 1, len(ksets)):
-                                    n_same += 1
-                                    if ksets[ia] & ksets[ib]:
-                                        n_same_ov += 1
-                            if n_same >= 1000:
-                                break
-                        # Measure background random-pair cDNA 12-mer overlap in the exact same pilot sample
-                        n_bg_s = min(n_rows, 600)
-                        step_bg = max(1, n_rows // n_bg_s)
-                        bg_idx = list(range(0, n_rows, step_bg))[:n_bg_s]
-                        bg_ksets = [
-                            {cdna_seqs[i_c][j : j + 12] for j in range(0, len(cdna_seqs[i_c]) - 11, 2)}
-                            for i_c in bg_idx
-                        ]
-                        n_bg, n_bg_ov = 0, 0
-                        for ia in range(0, len(bg_ksets), 2):
-                            for ib in range(ia + 1, min(len(bg_ksets), ia + 17)):
-                                if not _is_diff_locus(cdna_seqs[bg_idx[ia]], cdna_seqs[bg_idx[ib]]):
-                                    continue
-                                n_bg += 1
-                                if bg_ksets[ia] & bg_ksets[ib]:
-                                    n_bg_ov += 1
-                        p_same = n_same_ov / max(1, n_same)
-                        p_bg = n_bg_ov / max(1, n_bg)
-                        se = math.sqrt(max(1e-9, p_bg * (1.0 - p_bg) / max(1, n_same) + p_bg * (1.0 - p_bg) / max(1, n_bg)))
-                        z_mol = (p_same - p_bg) / se
-                        is_one_molecule = (n_same >= 20) and (p_same > max(2.0 * p_bg, p_bg + 0.005)) and (z_mol >= 3.29)
-                        if not is_one_molecule:
-                            best_agree, best_pairs, best_held = ag2, 0, held2
-                            copies_too = True
             break
     if copies_too:
         best_pairs = 0
-    if best_held is not None:                                # part of something longer that more reads would settle
-        best_pairs = min([best_pairs] + [n for h, n in starved if (best_held & ~h).sum() == 0 and h.sum() > best_held.sum()])
+    if best_held is not None:
+        best_pairs = min([best_pairs] + [n for h, n in starved if (best_held & ~h).sum() == 0 and best_held.sum() < h.sum() <= 36])
     return (best_agree, int(best_pairs)) if return_stats else best_agree
-
 
 def _detect_5p_umi_tag(seqs: Sequence[str]) -> tuple[str, int, str] | None:
     """Blindly detect a dual-read-class 5' UMI-tag architecture (e.g. Smart-seq3 / Smart-seq3xpress):
@@ -897,6 +905,39 @@ def _detect_5p_umi_tag(seqs: Sequence[str]) -> tuple[str, int, str] | None:
         return None
     return tag, umi_len, spacer
 
+
+
+def _holds_sequence(seqs: Sequence[str], width: int = 30) -> bool:
+    """Do reads with a fixed handle also carry an insert long enough to map (30 bases)?
+
+    Probes for transcripts (10x Flex) do: most reads share their 30 bases with other reads of the same probe. Antibody tags and
+    guides are shorter than that, and a longer open stretch in such a read holds random bases, which hardly ever recur.
+    """
+    n_pos = min(150, int(np.median([len(s) for s in seqs]))) if len(seqs) >= 20 else 0
+    if n_pos < width:
+        return False
+    entropy, cov = _pos_entropy_and_cov(seqs, n_pos)
+    is_open = (entropy >= 0.80) & (cov >= 0.50)
+    for a in range(0, n_pos - width + 1, 5):
+        if is_open[a : a + width].all():
+            seen = Counter(s[a : a + width] for s in seqs if len(s) >= a + width)
+            total = sum(seen.values())
+            if 2 * sum(c for c in seen.values() if c > 1) > total:
+                return True
+    return False
+
+
+def _behind_constant_linker(H_arr: np.ndarray, a: int, width: int = 12) -> bool:
+    """Pure sequence-agnostic check: does position `a` sit immediately behind a >=12-bp constant linker (H < 0.80)?"""
+    return a >= width and a <= len(H_arr) and bool((H_arr[a - width : a] < 0.80).all())
+
+
+def _oligo_run(bio: Sequence[str], med: int, exact=None) -> int:
+    """Longest constant stretch in reads that are nothing but an oligo (antibody tag, guide); 0 when they hold an insert to map."""
+    run = _bio_min_block_constant_run(bio, med)
+    if run >= 10 and exact is not None:
+        run = exact()
+    return 0 if run >= 10 and _holds_sequence(bio) else run
 
 
 def _make_native_const_run_cb(paths: Sequence[Path | list[Path]]):
@@ -1037,6 +1078,23 @@ def _infer_linked_layout(streams, grow_paired_cb, max_pilot_reads, map_rates, cd
         cb_len=sum(b - a for a, b in spans), umi_len=(umi[1] - umi[0]) if umi else 0,
         anchor_spec=LINKED_TAG + fits[cb],
         pilot_reads=len(streams[cb]), map_rates=map_rates, cdna_median_len=med, cdna_min_block_const_run=const_run,
+    )
+
+
+def _without_barcode(streams: Sequence[Sequence[str]], map_rates: list[float]) -> ChemistrySpec:
+    """Both mates are cDNA, of one cell or of bulk RNA. A mate that is mostly one base repeated is not: that read failed."""
+    for i, st in enumerate(streams):
+        n_one = sum(max(map(x.count, "ACGT")) > 0.625 * len(x) for x in st)               # midway between even use and one base only
+        if 2 * n_one > len(st) > 0:
+            raise UnresolvedChemistryError(
+                f"VERNIER found no barcode: read {i + 1} is one base repeated in {100 * n_one / len(st):.0f}% of reads, so it failed "
+                "or its barcode was not sequenced (cb_len=0).",
+                status="no_barcode", exit_code=3, diagnostics={"read": i + 1, "one_base_fraction": round(n_one / len(st), 4)},
+            )
+    return ChemistrySpec(
+        mode="paired_no_cb", cb_stream=None, cdna_stream="paired",
+        cb_spans=[], umi_span=None, cb_len=0, umi_len=0,
+        pilot_reads=len(streams[0]), map_rates=map_rates,
     )
 
 
@@ -1251,113 +1309,17 @@ def infer_chemistry_from_streams(
         )
 
     # -------------------------------------------------------------------------
-    # CASE 2: Paired-end reads (10x v2/v3/5', untrimmed 150x150 R1, Drop-seq, Parse, inDrop, Smart-seq2, swapped SRA!)
+    # CASE 2: Paired-end reads (10x v2/v3/5', untrimmed 150x150 R1, Drop-seq, CEL-seq2, Parse, inDrop, Smart-seq2/3, swapped SRA)
     # -------------------------------------------------------------------------
-    def _has_5p_droplet_boundary(cand_s: int) -> bool:
-        Lc = min(med_lens[cand_s], 48)
-        st_a = streams[cand_s]
-        st_b = streams[1 - cand_s]
-        if Lc < 16 or not st_a:
-            return False
-        # Leave-top-1-prefix-out structural invariance (zero new thresholds):
-        # a single conserved 5' Smart-seq3 tag disappears when the single most common 8-bp 5' prefix
-        # is removed, whereas a genuine multi-cell droplet barcode retains its 5' CB + separator/UMI drop.
-        k_p5 = max(1, min(Lc, int(math.ceil(math.log(max(4, len(st_a)), 4)))))
-        p5_counts = Counter(s[:k_p5] for s in st_a if len(s) >= k_p5 and "N" not in s[:k_p5])
-        if p5_counts:
-            top_p5 = p5_counts.most_common(1)[0][0]
-            rem_a, rem_b = [], []
-            for a, b in zip(st_a, st_b):
-                if len(a) < k_p5 or sum(x != y for x, y in zip(a[:k_p5], top_p5)) > 1:
-                    rem_a.append(a)
-                    rem_b.append(b)
-            if len(rem_a) < 40:
-                return False
-        else:
-            rem_a, rem_b = st_a, st_b
-        Hc, _ = _pos_entropy_and_cov(rem_a, Lc)
-        ag_c, np_c = _cross_locus_agreement(rem_a, rem_b, Lc, Hc, anchor_win=8, return_stats=True)
-        n_cb_pos = int(np.sum((Hc >= 1.2) & (ag_c > 0.55)))
-        if np_c < 25 or not (10 <= n_cb_pos <= 26):
-            return False
-        cb_prefix = max(8, min(Lc - 1, n_cb_pos))
-        cb_ag_5p = float(np.mean(ag_c[:min(cb_prefix, 12)]))
-        if cb_ag_5p <= 0.60:
-            return False
-        has_const_sep = bool(np.any(Hc[cb_prefix:Lc] < 1.1))
-        umi_hi = min(Lc, cb_prefix + 8)
-        has_umi_drop = (
-            (umi_hi > cb_prefix)
-            and float(np.mean(Hc[:min(cb_prefix, 12)])) >= 1.2
-            and float(np.mean(ag_c[cb_prefix:umi_hi])) < 0.5 * (0.25 + cb_ag_5p)
-        )
-        return has_const_sep or has_umi_drop
-
     linked = _infer_linked_layout(streams, grow_paired_cb, max_pilot_reads, map_rates, cdna_const_run_cb)
     if linked is not None:
         return linked
 
-    comb_cands: list[int] = []
-    if stream_scores[0] > 0.40 and stream_scores[1] > 0.40:
-        # Both mates map / have high diversity — check for an untrimmed 5'-anchored multi-cell droplet R1
-        # (verified via leave-top-1-prefix-out invariance), then Smart-seq3 5'-UMI tag, then internal
-        # split-pool linkers flanked by variable barcode blocks, else paired_no_cb.
-        found_cb_stream = None
-        for cand_s in (0, 1):
-            if _has_5p_droplet_boundary(cand_s):
-                found_cb_stream = cand_s
-                break
-        if found_cb_stream is None:
-            for tag_s_idx in (0, 1):
-                ss3 = _detect_5p_umi_tag(streams[tag_s_idx])
-                if ss3 is not None:
-                    tag_s, u_len, sp_s = ss3
-                    return ChemistrySpec(
-                        mode="smartseq3_umi", cb_stream=None, cdna_stream=tag_s_idx,
-                        cb_spans=[], umi_span=(len(tag_s), len(tag_s) + u_len),
-                        cb_len=0, umi_len=u_len, anchor_seq=f"{tag_s}|{sp_s}",
-                        pilot_reads=len(streams[0]), map_rates=map_rates,
-                    )
-            for cand_s in (0, 1):
-                Lf = min(med_lens[cand_s], 90)
-                dt_cut = _find_oligo_dt_tail(streams[cand_s], Lf)
-                if dt_cut is not None:
-                    Lf = dt_cut
-                if Lf >= 36 and streams[cand_s]:
-                    Hf, _ = _pos_entropy_and_cov(streams[cand_s], Lf)
-                    low_pos = [p for p in range(8, Lf) if Hf[p] < 0.80]
-                    var_pos = [p for p in range(Lf) if Hf[p] >= 1.2]
-                    if len(low_pos) >= 12 and len(var_pos) >= 16 and var_pos[0] < low_pos[0] and var_pos[-1] > low_pos[-1]:
-                        comb_cands.append(cand_s)
-            if not comb_cands:
-                return ChemistrySpec(
-                    mode="paired_no_cb", cb_stream=None, cdna_stream="paired",
-                    cb_spans=[], umi_span=None, cb_len=0, umi_len=0,
-                    pilot_reads=len(streams[0]), map_rates=map_rates,
-                )
-        cb_stream = found_cb_stream if found_cb_stream is not None else comb_cands[0]
-        cdna_stream = 1 - cb_stream
-    else:
-        if stream_scores[0] != stream_scores[1]:
-            cb_stream = 0 if stream_scores[0] < stream_scores[1] else 1
-        else:
-            cb_stream = 0 if med_lens[0] <= med_lens[1] else 1
-        cdna_stream = 1 - cb_stream
-
-    def _non_acgt_frac(seqs_in: Sequence[str], length: int) -> np.ndarray:
-        n_s = len(seqs_in)
-        if n_s == 0 or length <= 0:
-            return np.zeros(max(0, length), dtype=np.float64)
-        return np.array(
-            [sum(1 for s in seqs_in if len(s) > p and s[p] not in "ACGT") / n_s for p in range(length)],
-            dtype=np.float64,
-        )
-
-    def _infer_paired_for_orientation(cb_idx: int, max_len: int = 90) -> ChemistrySpec | None:
+    def _infer_paired_for_orientation(cb_idx: int, max_len: int = 90, allow_grow: bool = True, starved_out: list[bool] | None = None) -> ChemistrySpec | None:
         cdna_idx = 1 - cb_idx
-        st_cb = streams[cb_idx]
-        st_cdna = streams[cdna_idx]
         L_check = min(med_lens[cb_idx], max_len)
+        n_given = len(streams[cb_idx])
+        st_cb, st_cdna = _without_read_through(streams[cb_idx], streams[cdna_idx], L_check)
         dt_cut = _find_oligo_dt_tail(st_cb, L_check)
         if dt_cut is not None:
             L_check = dt_cut
@@ -1366,18 +1328,22 @@ def infer_chemistry_from_streams(
         H_chk, _ = _pos_entropy_and_cov(st_cb, L_check)
         agree_chk, np_init = _cross_locus_agreement(st_cb, st_cdna, L_check, H_chk, anchor_win=8, return_stats=True)
         _cr_pre = _bio_min_block_constant_run(st_cdna, med_lens[cdna_idx])
-        _confirmed_non_rna = False
-        if _cr_pre >= 10 and cdna_const_run_cb is not None:
-            _confirmed_non_rna = (cdna_const_run_cb(cdna_idx) >= 10)
-        if (np_init < 120 or (_cr_pre >= 10 and cdna_const_run_cb is None)) and not _confirmed_non_rna and len(st_cb) >= max_pilot_reads and grow_paired_cb is not None:
+        exact_run = (lambda: cdna_const_run_cb(cdna_idx)) if cdna_const_run_cb is not None else None
+        _confirmed_non_rna = exact_run is not None and _oligo_run(st_cdna, med_lens[cdna_idx], exact_run) >= 10
+        _needs_grow = (np_init < 120 or (_cr_pre >= 10 and cdna_const_run_cb is None and not _holds_sequence(st_cdna))) and not _confirmed_non_rna and n_given >= max_pilot_reads and grow_paired_cb is not None
+        if starved_out is not None and _needs_grow:
+            starved_out[0] = True
+        if allow_grow and _needs_grow:
             for grow_n in (64000, 160000):
                 s0_g, s1_g = grow_paired_cb(grow_n)
                 s_cb_g, s_cd_g = (s0_g, s1_g) if cb_idx == 0 else (s1_g, s0_g)
+                n_given = len(s_cb_g)
+                s_cb_g, s_cd_g = _without_read_through(s_cb_g, s_cd_g, L_check)
                 st_cb, st_cdna = s_cb_g, s_cd_g
                 H_chk, _ = _pos_entropy_and_cov(s_cb_g, L_check)
                 agree_chk, np_g = _cross_locus_agreement(s_cb_g, s_cd_g, L_check, H_chk, anchor_win=8, return_stats=True)
-                cr_g = 0 if cdna_const_run_cb is not None else _bio_min_block_constant_run(s_cd_g, med_lens[cdna_idx])
-                if (np_g >= 120 and cr_g < 10) or len(s_cb_g) < grow_n:
+                cr_g = 0 if cdna_const_run_cb is not None else _oligo_run(s_cd_g, med_lens[cdna_idx])
+                if (np_g >= 120 and cr_g < 10) or n_given < grow_n:
                     break
         L = L_check
 
@@ -1443,19 +1409,14 @@ def infer_chemistry_from_streams(
                     cb_len=cb_len_s, umi_len=umi_len_s, anchor_seq=anc, anchor_spec=a_spec, anchor_relative=True,
                     pilot_reads=len(st_cb), map_rates=map_rates,
                     cdna_median_len=int(np.median([len(s) for s in st_cdna])) if st_cdna else 0,
-                    cdna_min_block_const_run=(
-                        lambda _cr: (
-                            cdna_const_run_cb(cdna_idx) if (_cr >= 10 and cdna_const_run_cb is not None) else _cr
-                        )
-                    )(_bio_min_block_constant_run(st_cdna, int(np.median([len(s) for s in st_cdna])) if st_cdna else 0)),
+                    cdna_min_block_const_run=_oligo_run(st_cdna, int(np.median([len(s) for s in st_cdna])) if st_cdna else 0, exact_run),
                 )
 
-        # Standard or multi-linker combinatorial (10x v2/v3/3.1/5', untrimmed 150bp R1, Drop-seq, Parse/SPLiT-seq, PIP-seq)
+        # Standard or multi-linker combinatorial (10x v2/v3/3.1/5', untrimmed 150bp R1, Drop-seq, CEL-seq2, Parse, PIP-seq)
         H = H_chk
-        is_var = H >= 1.2
+        n_frac_u = _non_acgt_share(st_cb, L)
+        is_var = (H >= 1.2) & (n_frac_u < 0.50)
         agree = agree_chk
-        # If >= 2 genuine constant linkers (H < 0.8) separate >= 3 variable blocks, run leave-one-block-out
-        # combinatorial cross-fitting so short (6-bp) or low-cardinality split-pool tiers resolve cleanly!
         vblocks: list[tuple[int, int]] = []
         vi = 0
         while vi < L:
@@ -1479,16 +1440,13 @@ def infer_chemistry_from_streams(
         cut = _halfway(agree[is_var])
         is_cb = is_var & (agree > cut)
 
-        # A single position inside a barcode belongs to it if it follows the cell too, or varies but falls just short. One that is
-        # constant can be a linker, but not where a piece beside it is too short to be a part of its own: there, few wells were
-        # used and happen to share that base.
         is_cb_bridged = is_cb.copy()
         for g in range(1, L - 1):
             if is_cb[g] or not (is_cb[g - 1] and is_cb[g + 1]):
                 continue
             before, behind = is_cb[:g][::-1], is_cb[g + 1 :]
             shorter = min(int(np.cumprod(before).sum()), int(np.cumprod(behind).sum()))
-            is_cb_bridged[g] = H[g] >= 1.0 or agree[g] > cut or shorter < 6
+            is_cb_bridged[g] = H[g] >= 1.0 or agree[g] > cut or shorter < 6 or n_frac_u[g] >= 0.50
         is_cb = is_cb_bridged
 
         cb_spans: list[tuple[int, int]] = []
@@ -1507,7 +1465,29 @@ def infer_chemistry_from_streams(
         if cb_len_c <= 0:
             return None
 
-        rem_var = is_var & (~is_cb)
+        # Multi-cell invariance: a single conserved 5' tag (e.g. Smart-seq3 ATTGCGCAATG) vanishes when its single
+        # most frequent barcode sequence (within 1 mismatch) is excluded; a genuine multi-cell library retains its barcode.
+        if len(cb_spans) == 1 and cb_spans[0][0] == 0:
+            a0, b0 = cb_spans[0]
+            k_p5 = max(1, min(b0, int(math.ceil(math.log(max(4, len(st_cb)), 4)))))
+            p5_cnt = Counter(s[:k_p5] for s in st_cb[:4000] if len(s) >= b0 and "N" not in s[:k_p5])
+            if p5_cnt:
+                top_p5, top_n = p5_cnt.most_common(1)[0]
+                tot_p5 = sum(p5_cnt.values())
+                if top_n >= max(20, int(0.10 * tot_p5)):
+                    rem_a, rem_b = [], []
+                    for s_a, s_b in zip(st_cb, st_cdna):
+                        if len(s_a) < k_p5 or sum(x != y for x, y in zip(s_a[:k_p5], top_p5)) > 1:
+                            rem_a.append(s_a)
+                            rem_b.append(s_b)
+                    if len(rem_a) < 40:
+                        return None
+                    Hr, _ = _pos_entropy_and_cov(rem_a, L)
+                    ag_r, np_r = _cross_locus_agreement(rem_a, rem_b, L, Hr, anchor_win=min(8, cb_len_c), return_stats=True)
+                    if float(np.mean(ag_r[a0:b0])) <= 0.50:
+                        return None
+
+        rem_var = (H >= 1.2) & (~is_cb)
         umi_spans: list[tuple[int, int]] = []
         i = 0
         while i < L:
@@ -1520,7 +1500,6 @@ def infer_chemistry_from_streams(
                 i = j
             else:
                 i += 1
-        n_frac_u = _non_acgt_frac(st_cb, L)
         def _clip_dead_umi_edges(sp: tuple[int, int]) -> tuple[int, int]:
             u0_c, u1_c = sp
             while u0_c < u1_c and n_frac_u[u0_c] >= 0.50:
@@ -1535,7 +1514,11 @@ def infer_chemistry_from_streams(
             for sp in umi_spans:
                 sp = _clip_dead_umi_edges(sp)
                 if sp[0] == cb_max or sp[1] == cb_min:
-                    sp = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, sp[0], sp[1])
+                    end = _umi_end(st_cb, cb_spans, sp[0], sp[1])
+                    more_behind = sp[1] < med_lens[cb_idx] if sp[0] == cb_max else sp[0] > 0
+                    if end is None and (more_behind or sp[1] - sp[0] > 24) and grow_paired_cb is not None and n_given >= max_pilot_reads:
+                        end = _umi_end(grow_paired_cb(160000)[cb_idx], cb_spans, sp[0], sp[1])
+                    sp = end or sp
                 trimmed_umis.append(sp)
             def _umi_rank(sp: tuple[int, int]) -> tuple[int, int]:
                 valid_n = sum(1 for p in range(sp[0], sp[1]) if n_frac_u[p] < 0.50)
@@ -1545,8 +1528,8 @@ def infer_chemistry_from_streams(
             adj_umis = [sp for sp in bounded_umis if sp[0] == cb_max or sp[1] == cb_min]
             if adj_umis:
                 umi_span = max(adj_umis, key=_umi_rank)
-            elif bounded_umis:
-                umi_span = max(bounded_umis, key=_umi_rank)
+            elif written := [sp for sp in bounded_umis if not _behind_constant_linker(H, sp[0])]:
+                umi_span = max(written, key=_umi_rank)
             else:
                 umi_span = None
         else:
@@ -1555,14 +1538,12 @@ def infer_chemistry_from_streams(
         umi_len_c = (umi_span[1] - umi_span[0]) if umi_span else 0
         if len(cb_spans) == 1 and cb_len_c > 36:
             return None
-        # A barcode ends from one base to the next: its neighbours agree by chance, or do not vary. Overlapping pieces of one
-        # sequence agree less and less the farther one looks. Right outside a barcode, agreement is nearer to chance than to `cut`.
         varying = np.flatnonzero(is_var)
         for near in (varying[varying < cb_spans[0][0]][-4:], varying[varying >= cb_spans[-1][1]][:4]):
             if near.size and float(np.mean(agree[near])) > 0.5 * (0.25 + cut):
                 return None
         if umi_span is None and stream_scores and native_index is not None and stream_scores[cb_idx] > 0.40:
-            return None                                      # it maps and nothing marks a barcode off from the sequence
+            return None
         return ChemistrySpec(
             mode="combinatorial" if len(cb_spans) > 1 else "standard_droplet",
             cb_stream=cb_idx,
@@ -1574,83 +1555,164 @@ def infer_chemistry_from_streams(
             pilot_reads=len(st_cb),
             map_rates=map_rates,
             cdna_median_len=int(np.median([len(s) for s in st_cdna])) if st_cdna else 0,
-            cdna_min_block_const_run=(
-                lambda _cr: (
-                    cdna_const_run_cb(cdna_idx) if (_cr >= 10 and cdna_const_run_cb is not None) else _cr
-                )
-            )(_bio_min_block_constant_run(st_cdna, int(np.median([len(s) for s in st_cdna])) if st_cdna else 0)),
+            cdna_min_block_const_run=_oligo_run(st_cdna, int(np.median([len(s) for s in st_cdna])) if st_cdna else 0, exact_run),
         )
 
-    if comb_cands:
-        for cand_s in comb_cands:
-            spec_c = _infer_paired_for_orientation(cand_s)
-            if spec_c is not None and spec_c.mode == "combinatorial" and len(spec_c.cb_spans) >= 2:
-                return spec_c
+    def _is_clean_droplet(sp: ChemistrySpec | None) -> bool:
+        return (
+            sp is not None
+            and 6 <= sp.cb_len <= 36
+            and sp.umi_len >= 4
+            and sp.cdna_median_len >= 30
+            and sp.cdna_min_block_const_run < 10
+        )
+
+    def _spec_quality(sp: ChemistrySpec) -> tuple:
+        valid_cb = 6 <= sp.cb_len <= 36
+        has_umi = sp.umi_len >= 4
+        valid_cdna = (sp.cdna_median_len >= 30) and (sp.cdna_min_block_const_run < 10)
+        is_std = sp.mode in ("standard_droplet", "combinatorial")
+        cdna_map = map_rates[sp.cdna_stream] if (len(map_rates) == 2 and isinstance(sp.cdna_stream, int)) else 0.0
+        starts_5p = int(sp.cb_spans[0][0] == 0) if sp.cb_spans else 0
+        # Prefer shorter clean barcodes (e.g. 16bp 10x CB over a 28bp cDNA artifact) when both clear all checks
+        compact_cb = int(sp.cb_len <= 24)
+        return (
+            int(valid_cb and has_umi and valid_cdna),
+            int(valid_cdna),
+            int(has_umi),
+            int(is_std),
+            round(cdna_map, 2),
+            compact_cb,
+            starts_5p,
+        )
+
+    def _try_mate(cb_idx: int, allow_grow: bool = True) -> tuple[ChemistrySpec | None, bool]:
+        if not streams[cb_idx]:
+            return None, False
+        if allow_grow and med_lens[cb_idx] >= 60:
+            # On expensive 160k grow for long reads, test the 48-bp 5' droplet prefix first (4x faster than 90bp cDNA!).
+            st48_g = [False]
+            sp48_g = _infer_paired_for_orientation(cb_idx, max_len=48, allow_grow=True, starved_out=st48_g)
+            if _is_clean_droplet(sp48_g) and sp48_g.cb_spans and sp48_g.cb_spans[0][0] == 0 and sp48_g.cb_spans[-1][1] < 44:
+                return sp48_g, False
+        st90 = [False]
+        sp90 = _infer_paired_for_orientation(cb_idx, max_len=90, allow_grow=allow_grow, starved_out=st90)
+        if _is_clean_droplet(sp90) and not st90[0]:
+            return sp90, False
+        if med_lens[cb_idx] >= 60 and not allow_grow:
+            st48 = [False]
+            sp48 = _infer_paired_for_orientation(cb_idx, max_len=48, allow_grow=False, starved_out=st48)
+            # Only accept a 48-bp prefix window for a genuine 5'-anchored droplet barcode strictly ending before the
+            # artificial 48-bp cut (never truncated 5' cDNA behind a Smart-seq3 tag+UMI!).
+            if (
+                sp48 is not None
+                and sp48.cb_spans
+                and sp48.cb_spans[0][0] == 0
+                and sp48.cb_spans[-1][1] < 44
+                and (sp90 is None or _spec_quality(sp48) > _spec_quality(sp90))
+            ):
+                return sp48, st48[0]
+        return sp90, st90[0]
+
+    if native_index is not None and stream_scores[0] != stream_scores[1]:
+        first_cb = 0 if stream_scores[0] < stream_scores[1] else 1
+    else:
+        first_cb = 0 if med_lens[0] <= med_lens[1] else 1
+    second_cb = 1 - first_cb
+
+    # Two-pass symmetric evaluation: first probe fast on the 10k pilot (no expensive 160k grow on cDNA mate!);
+    # grow to 64k->160k only on a mate that needs more reads (either neither mate is clean, or the winning mate starved).
+    def _is_full_short_cb(sp: ChemistrySpec | None, idx: int) -> bool:
+        return sp is not None and sp.umi_len == 0 and med_lens[idx] < 24 and sp.cb_len >= med_lens[idx]
+
+    def _valid_for_dual_mapped(sp: ChemistrySpec | None) -> bool:
+        if sp is None:
+            return False
+        if native_index is not None and len(map_rates) == 2 and min(map_rates) > 0.40:
+            if not (sp.cb_spans and sp.cb_spans[0][0] == 0 and sp.umi_span is not None and sp.cb_len <= 24):
+                return False
+            cb_end = sp.cb_spans[-1][1]
+            if abs(sp.umi_span[0] - cb_end) > 2:
+                return False
+        return True
+
+    sp_first, st_first = _try_mate(first_cb, allow_grow=False)
+    if not _valid_for_dual_mapped(sp_first):
+        sp_first = None
+    sp_second, st_second = (None, False)
+    if (not _is_full_short_cb(sp_first, first_cb)) and ((not _is_clean_droplet(sp_first)) or st_first or min(med_lens) >= 45 or med_lens[0] == med_lens[1]):
+        sp_second, st_second = _try_mate(second_cb, allow_grow=False)
+        if not _valid_for_dual_mapped(sp_second):
+            sp_second = None
+
+    settled_first = (_is_clean_droplet(sp_first) and not st_first) or _is_full_short_cb(sp_first, first_cb)
+    settled_second = (_is_clean_droplet(sp_second) and not st_second) or _is_full_short_cb(sp_second, second_cb)
+    if not (settled_first or settled_second) and grow_paired_cb is not None:
+        if _is_clean_droplet(sp_first) and st_first:
+            g_first, _ = _try_mate(first_cb, allow_grow=True)
+            if _valid_for_dual_mapped(g_first):
+                sp_first = g_first
+        elif _is_clean_droplet(sp_second) and st_second:
+            g_second, _ = _try_mate(second_cb, allow_grow=True)
+            if _valid_for_dual_mapped(g_second):
+                sp_second = g_second
+        else:
+            if st_first:
+                g_first, _ = _try_mate(first_cb, allow_grow=True)
+                if _valid_for_dual_mapped(g_first) and (sp_first is None or _spec_quality(g_first) > _spec_quality(sp_first)):
+                    sp_first = g_first
+            if not _is_clean_droplet(sp_first) and not _is_full_short_cb(sp_first, first_cb) and st_second:
+                g_second, _ = _try_mate(second_cb, allow_grow=True)
+                if _valid_for_dual_mapped(g_second) and (sp_second is None or _spec_quality(g_second) > _spec_quality(sp_second)):
+                    sp_second = g_second
+
+    def _canonical_tie_key(sp: ChemistrySpec) -> tuple:
+        st_s = streams[sp.cb_stream] if isinstance(sp.cb_stream, int) else []
+        a0 = sp.cb_spans[0][0] if sp.cb_spans else 0
+        b0 = sp.cb_spans[0][1] if sp.cb_spans else 0
+        top_cb = ""
+        if st_s and b0 > a0:
+            cnt = Counter(s[a0:b0] for s in st_s[:2000] if len(s) >= b0)
+            if not cnt:
+                cnt = Counter(s[a0:b0] for s in st_s if len(s) >= b0)
+            if cnt:
+                top_cb = cnt.most_common(1)[0][0]
+        return (tuple(sp.cb_spans), sp.umi_span or (-1, -1), top_cb)
+
+    cands = [sp for sp in (sp_first, sp_second) if sp is not None]
+    if cands:
+        if len(cands) == 2:
+            q0, q1 = _spec_quality(cands[0]), _spec_quality(cands[1])
+            if q0 != q1:
+                return cands[0] if q0 > q1 else cands[1]
+            return cands[0] if _canonical_tie_key(cands[0]) <= _canonical_tie_key(cands[1]) else cands[1]
+        return cands[0]
+
+    # Neither mate carries a multi-cell droplet barcode: check Smart-seq3 5'-UMI tag symmetrically across both mates.
+    ss3_hits = []
+    for tag_s_idx in (0, 1):
+        ss3 = _detect_5p_umi_tag(streams[tag_s_idx])
+        if ss3 is not None:
+            ss3_hits.append((ss3, tag_s_idx))
+    if ss3_hits:
+        ss3_hits.sort(key=lambda x: (-len(x[0][0]), x[0][0], x[0][2]))
+        (tag_s, u_len, sp_s), tag_s_idx = ss3_hits[0]
         return ChemistrySpec(
-            mode="paired_no_cb", cb_stream=None, cdna_stream="paired",
-            cb_spans=[], umi_span=None, cb_len=0, umi_len=0,
+            mode="smartseq3_umi", cb_stream=None, cdna_stream=tag_s_idx,
+            cb_spans=[], umi_span=(len(tag_s), len(tag_s) + u_len),
+            cb_len=0, umi_len=u_len, anchor_seq=f"{tag_s}|{sp_s}",
             pilot_reads=len(streams[0]), map_rates=map_rates,
         )
 
-    spec = _infer_paired_for_orientation(cb_stream)
-    alt_cb = 1 - cb_stream
-    if spec is not None:
-        if native_index is None and spec.umi_len == 0 and spec.cb_len > 36 and streams[alt_cb]:
-            spec_alt_full = _infer_paired_for_orientation(alt_cb)
-            if (
-                spec_alt_full is not None
-                and 0 < spec_alt_full.cb_len <= 36
-                and spec_alt_full.umi_len > 0
-            ):
-                return spec_alt_full
-        return spec
-
-    if streams[alt_cb]:
-        spec_alt_comb = _infer_paired_for_orientation(alt_cb, max_len=90)
-        if spec_alt_comb is not None and spec_alt_comb.mode == "combinatorial" and len(spec_alt_comb.cb_spans) >= 2:
-            return spec_alt_comb
-    L_alt = min(med_lens[alt_cb], 48)
-    if L_alt >= 16 and streams[alt_cb]:
-        spec_alt = _infer_paired_for_orientation(alt_cb, max_len=48)
-        if (
-            spec_alt is not None
-            and spec_alt.mode == "standard_droplet"
-            and len(spec_alt.cb_spans) == 1
-            and spec_alt.cb_spans[0][0] == 0
-            and 10 <= spec_alt.cb_len <= 26
-            and _has_5p_droplet_boundary(alt_cb)
-        ):
-            return spec_alt
-
-    L_dt = min(med_lens[cb_stream], 90)
-    dt_cb = _find_oligo_dt_tail(streams[cb_stream], L_dt)
-    if dt_cb is not None and med_lens[cb_stream] >= 60:
-        H_all, _ = _pos_entropy_and_cov(streams[cb_stream], L_dt)
-        if sum(1 for h in H_all[:dt_cb] if h >= 1.2) < 10 and sum(1 for h in H_all[dt_cb:] if h >= 1.2) >= 10:
-            return ChemistrySpec(
-                mode="paired_no_cb",
-                cb_stream=None,
-                cdna_stream="paired",
-                cb_spans=[],
-                umi_span=None,
-                cb_len=0,
-                umi_len=0,
-                pilot_reads=len(streams[0]),
-                map_rates=map_rates,
-            )
-    if min(stream_scores) > 0.40 and not comb_cands:
-        return ChemistrySpec(
-            mode="paired_no_cb",
-            cb_stream=None,
-            cdna_stream="paired",
-            cb_spans=[],
-            umi_span=None,
-            cb_len=0,
-            umi_len=0,
-            pilot_reads=len(streams[0]),
-            map_rates=map_rates,
-            ambiguous_no_cb=True,
-        )
+    for cand_s in (first_cb, second_cb):
+        L_dt = min(med_lens[cand_s], 90)
+        dt_cb = _find_oligo_dt_tail(streams[cand_s], L_dt)
+        if dt_cb is not None and med_lens[cand_s] >= 60:
+            H_all, _ = _pos_entropy_and_cov(streams[cand_s], L_dt)
+            if sum(1 for h in H_all[:dt_cb] if h >= 1.2) < 10 and sum(1 for h in H_all[dt_cb:] if h >= 1.2) >= 10:
+                return _without_barcode(streams, map_rates)
+    if len(stream_scores) == 2 and min(stream_scores) > 0.40:
+        return _without_barcode(streams, map_rates)
     bio_idx_err = 1 if med_lens[1] >= med_lens[0] else 0
     tso_diag = detect_tso_concatemer(streams[bio_idx_err])
     if float(tso_diag["concatemer_2plus_fraction"]) >= 0.50:
@@ -1658,6 +1720,13 @@ def infer_chemistry_from_streams(
             f"VERNIER detected a TSO concatemer artifact ({tso_diag['concatemer_2plus_fraction']*100:.1f}% of reads "
             "contain >=2 TSO copies; cb_len=0).",
             status="tso_concatemer_artifact",
+            exit_code=3,
+            diagnostics={"tso_diagnostics": tso_diag},
+        )
+    if _oligo_run(streams[bio_idx_err], med_lens[bio_idx_err]) >= 10:
+        raise UnresolvedChemistryError(
+            "VERNIER detected a fixed-oligo / short-tag biological mate with no cell barcode (cb_len=0).",
+            status="atac_or_short_tag_only",
             exit_code=3,
             diagnostics={"tso_diagnostics": tso_diag},
         )

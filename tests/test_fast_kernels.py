@@ -23,7 +23,7 @@ SPEC = ChemistrySpec(mode="standard_droplet", cb_stream=0, cdna_stream=1, cb_spa
 
 
 @pytest.mark.skipif(CXX is None, reason="no C++ compiler")
-@pytest.mark.parametrize("program, args", [("fuzz_kernels", ["11", "40000"]), ("fuzz_gzip", ["12", "60"]), ("check_draws", [])])
+@pytest.mark.parametrize("program, args", [("fuzz_kernels", ["11", "40000"]), ("fuzz_gzip", ["12", "60"]), ("check_draws", []), ("check_weight_products", [])])
 def test_fast_code_matches_the_reference(tmp_path, program, args):
     exe = tmp_path / program
     import sys as _sys

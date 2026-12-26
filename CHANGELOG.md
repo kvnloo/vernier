@@ -2,6 +2,19 @@
 
 All notable changes to VERNIER. Historical v0.4.x–v0.5.1 numbers come from [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.5.2+ deltas come from the release verification tables and release notes.
 
+## v0.9.1 (2026-12-25)
+
+### Memory, Portability & Backward Compatibility
+- **Streaming seed projection (-37.9% peak RAM):** Projects only the seed buckets observed in the current library into a compact resident hash table (`vernier_projection.hpp`), dropping Open-7 peak RSS from 4,202.4 MB to 2,611.6 MB on full human GRCh38 / mouse GRCm39 without rebuilding indexes.
+- **Zero-sidecar `VER5` backward compatibility:** Existing `v0.7.x` `VER5` (`5REV`) indexes load directly and reconstruct high-copy repeat postings on load with bit-exact parity (`0.0` max count and `p_cell` difference vs native `VER6` on GRCh38 and GRCm39).
+- **Portable SIMD & exact arithmetic:** Runtime-dispatched AVX2/VBMI kernels (`vernier_fast.hpp`, portable `-march=x86-64` builds cleanly with zero unguarded vector instructions), bounds-guarded `Word6::scan`, batch-disjoint `ReadSchedule` (`2*BATCH` defer gap, `<20 bp` tag-0 exclusion), and exact big-integer `WeightProduct` multi-gene UMI weighting (`0/96` permutation failures).
+
+### Chemistry Probing, SRA Split-Segments & Source Filtering
+- **Symmetric two-pass chemistry probe:** Fixes 9-bp half-barcode truncations across long/equal-length mates (`28/28` G11 + stratified SRA libraries, `28/28` exact R1/R2 swap symmetry including `<45 bp` equal-length mates), replaces hardcoded Tn5 sequences with sequence-agnostic constant-linker detection (`0/21` real 10x scATAC libraries, `0/126` 12k windows, `0/32` canonical/mutated inline scATAC), and skips homopolymer-only reads during `.sra` pilot sampling.
+- **Position-agnostic SRA split-segment joining:** Cleanly joins split-barcode segments across `8/8` real NCBI `inDrops v3` libraries and Nextera readthrough runs without joining pooled sample indexes (`SI-TT` hopping) and selects the cDNA mate cleanly on equal-length PE150 3-segment archives.
+- **Continuous per-cell somatic hypermutation rescue (`vernier_source.hpp`):** Smooth leave-top-2-single-gene-loci-out posterior weight recovers +59% to +61% B-cell immunoglobulin variable-region UMIs (`SRR24319001`: `95,311.6 -> 152,965.7`, `SRR24301818`: `117,230.6 -> 186,770.3`) while excluding multi-gene sentinels (`UINT32_MAX`), keeping wrong-species rejection at 0 false cells, and reporting `unlike_genome_frac` and `unlike_genome_cells` telemetry (preserved across Smart-seq3 merges).
+- **Protocol-agnostic gene-level strand calibration & quantification parity:** Replaces the fixed 0.80 read-vote strand threshold with gene-level exon-vs-intron strand calibration, restores `gene_forms` spliced/unspliced priors across long-read, Smart-seq3, and `merge_shards` paths, and restores whole-file `MinHashPilot` linked-layout refitting (`__LINKED__`) for exact read-order shuffle invariance.
+
 ## v0.8.0 (2026-12-24)
 
 ### Breaking / Format Changes

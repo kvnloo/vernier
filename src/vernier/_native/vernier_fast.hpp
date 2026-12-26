@@ -4,6 +4,7 @@
 // or a "don't know" answer that sends the caller to the reference kernel.
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -348,116 +349,152 @@ struct VfBridge {
 };
 
 #if VERNIER_HAS_X86_SIMD
-// Tables for the byte-aligned scan. A genome byte holds four bases; an 8-mer starting at base 4b + o always covers byte
-// b + 1 completely. Its class is the low nibble of that byte; the other nibbles it touches in bytes b, b + 1, b + 2 are
-// looked up per class (16 classes = two 8-bit tables per nibble), half-covered nibbles with the free base left open.
-struct VfByteTab { alignas(16) uint8_t t[14][2][16]; };
-static inline void vf_byte_tables(const std::vector<uint16_t>& pats, const uint64_t* present, VfByteTab& T) {
-    std::memset(&T, 0, sizeof T);
-    auto put = [&](int c, uint32_t cls, uint32_t nib) { T.t[c][cls >> 3][nib] |= static_cast<uint8_t>(1U << (cls & 7U)); };
-    for (uint16_t v : pats) {
-        if (!((present[v >> 6] >> (v & 63U)) & 1ULL)) continue;
-        auto nib = [&](int i) -> uint32_t { return (uint32_t(v) >> (2 * i)) & 15U; };
-        const uint32_t first = v & 3U, last = uint32_t(v) >> 14;
-        uint32_t c = nib(4);                                                       // o = 0
-        put(0, c, nib(0)); put(1, c, nib(2)); put(2, c, nib(6));
-        c = nib(3);                                                                // o = 1
-        for (uint32_t x = 0; x < 4; ++x) { put(3, c, (first << 2) | x); put(6, c, last | (x << 2)); }
-        put(4, c, nib(1)); put(5, c, nib(5));
-        c = nib(2);                                                                // o = 2
-        put(7, c, nib(0)); put(8, c, nib(4)); put(9, c, nib(6));
-        c = nib(1);                                                                // o = 3
-        for (uint32_t x = 0; x < 4; ++x) { put(10, c, (first << 2) | x); put(13, c, last | (x << 2)); }
-        put(11, c, nib(3)); put(12, c, nib(5));
-    }
+static inline bool vf_has_vbmi() {
+    static const bool has = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                            __builtin_cpu_supports("avx512vbmi");
+    return has;
 }
-
-// Exact scan for the read's 8-mers in genome [lo, end). Returns false when more than `cap` hits exist.
-__attribute__((target("avx2")))
-static inline bool vf_scan8_avx2(
-    const uint64_t* bits, uint64_t nwords, uint64_t lo, uint64_t end, const VfByteTab& T,
-    const uint64_t* present, const int32_t* head, const int32_t* next_pos, size_t cap,
-    std::vector<uint32_t>& hr, std::vector<uint32_t>& hq
-) {
-    // Candidates are written unconditionally and kept only if their 8-mer is in the read, so nothing is mispredicted here.
-    const uint64_t origin = lo;
-    thread_local std::vector<uint32_t> at, key;
-    constexpr size_t BUF = 4096;
-    if (at.size() < BUF + 160) { at.resize(BUF + 160); key.resize(BUF + 160); }
-    size_t n_at = 0;
-    auto expand = [&]() -> bool {
-        for (size_t z = 0; z < n_at; ++z) {
-            int32_t qs[3]; int n = 0;
-            for (int32_t qp = head[key[z]]; qp >= 0 && n < 3; qp = next_pos[qp]) qs[n++] = qp;
-            for (int k = n - 1; k >= 0; --k) { hr.push_back(at[z]); hq.push_back(uint32_t(qs[k])); }
-        }
-        n_at = 0;
+// Every 8-mer implies several overlapping shorter words. Give each
+// distinct target a color bit, and require that bit to be present at
+// all of its offsets. Sharing a color can only add candidates. The
+// exact 16-bit membership test removes all of them before chaining.
+struct VfTargets {
+    const uint64_t* bits;
+    uint64_t nwords, lo, end;
+    const uint64_t* present;
+    const int32_t* head;
+    const int32_t* next;
+    size_t cap;
+    std::vector<uint32_t>& hr;
+    std::vector<uint32_t>& hq;
+    bool accept(uint64_t p, uint32_t word) const {
+        if (!((present[word >> 6] >> (word & 63U)) & 1ULL)) return true;
+        int32_t q[3]; size_t n = 0;
+        for (int32_t a = head[word]; a >= 0 && n < 3; a = next[a]) q[n++] = a;
+        while (n) { hr.push_back(uint32_t(p - lo)); hq.push_back(uint32_t(q[--n])); }
         return hr.size() <= cap;
-    };
-    auto probe = [&](uint64_t p) {
-        const uint64_t w = p >> 5; const uint32_t o = uint32_t(p & 31ULL) << 1;
-        uint64_t v = bits[w] >> o;
-        if (o > 48 && w + 1 < nwords) v |= bits[w + 1] << (64U - o);
-        const uint32_t c = uint32_t(v & 0xFFFFULL);
-        at[n_at] = uint32_t(p - origin); key[n_at] = c;
-        n_at += size_t((present[c >> 6] >> (c & 63U)) & 1ULL);
-    };
-    const uint8_t* g = reinterpret_cast<const uint8_t*>(bits);
-    const uint64_t gbytes = nwords * 8ULL;
-    uint64_t b = lo >> 2;
-    const uint64_t bend = (end + 3) >> 2; // bytes that contain a start position
-    alignas(16) static const uint8_t cls[2][16] = {{1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 64, 128}};
-    const __m256i nib = _mm256_set1_epi8(0x0F), zero = _mm256_setzero_si256();
-    __m256i t[14][2], tc[2];
-    for (int i = 0; i < 14; ++i) for (int h = 0; h < 2; ++h) t[i][h] = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(T.t[i][h])));
-    for (int h = 0; h < 2; ++h) tc[h] = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(cls[h])));
-    const __m256i bit0 = _mm256_set1_epi8(1), bit1 = _mm256_set1_epi8(2), bit2 = _mm256_set1_epi8(4), bit3 = _mm256_set1_epi8(8);
-    for (; b < bend && b + 36 <= gbytes; b += 32) {
-        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g + b));
-        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g + b + 1));
-        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g + b + 2));
-        const __m256i n0l = _mm256_and_si256(v0, nib), n0h = _mm256_and_si256(_mm256_srli_epi16(v0, 4), nib);
-        const __m256i n1l = _mm256_and_si256(v1, nib), n1h = _mm256_and_si256(_mm256_srli_epi16(v1, 4), nib);
-        const __m256i n2l = _mm256_and_si256(v2, nib), n2h = _mm256_and_si256(_mm256_srli_epi16(v2, 4), nib);
-        __m256i m0 = zero, m1 = zero, m2 = zero, m3 = zero;
-        for (int h = 0; h < 2; ++h) {
-            const __m256i c = _mm256_shuffle_epi8(tc[h], n1l);
-            m0 = _mm256_or_si256(m0, _mm256_and_si256(_mm256_and_si256(c, _mm256_shuffle_epi8(t[0][h], n0l)),
-                                                      _mm256_and_si256(_mm256_shuffle_epi8(t[1][h], n0h), _mm256_shuffle_epi8(t[2][h], n1h))));
-            m1 = _mm256_or_si256(m1, _mm256_and_si256(_mm256_and_si256(_mm256_and_si256(c, _mm256_shuffle_epi8(t[3][h], n0l)), _mm256_shuffle_epi8(t[4][h], n0h)),
-                                                      _mm256_and_si256(_mm256_shuffle_epi8(t[5][h], n1h), _mm256_shuffle_epi8(t[6][h], n2l))));
-            m2 = _mm256_or_si256(m2, _mm256_and_si256(_mm256_and_si256(c, _mm256_shuffle_epi8(t[7][h], n0h)),
-                                                      _mm256_and_si256(_mm256_shuffle_epi8(t[8][h], n1h), _mm256_shuffle_epi8(t[9][h], n2l))));
-            m3 = _mm256_or_si256(m3, _mm256_and_si256(_mm256_and_si256(_mm256_and_si256(c, _mm256_shuffle_epi8(t[10][h], n0h)), _mm256_shuffle_epi8(t[11][h], n1h)),
-                                                      _mm256_and_si256(_mm256_shuffle_epi8(t[12][h], n2l), _mm256_shuffle_epi8(t[13][h], n2h))));
-        }
-        const __m256i any = _mm256_or_si256(_mm256_or_si256(m0, m1), _mm256_or_si256(m2, m3));
-        uint32_t nz = ~static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(any, zero)));
-        if (!nz) continue;
-        const __m256i acc = _mm256_or_si256(
-            _mm256_or_si256(_mm256_andnot_si256(_mm256_cmpeq_epi8(m0, zero), bit0), _mm256_andnot_si256(_mm256_cmpeq_epi8(m1, zero), bit1)),
-            _mm256_or_si256(_mm256_andnot_si256(_mm256_cmpeq_epi8(m2, zero), bit2), _mm256_andnot_si256(_mm256_cmpeq_epi8(m3, zero), bit3)));
-        alignas(32) uint8_t f[32];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(f), acc);
-        while (nz) {
-            const uint32_t k = static_cast<uint32_t>(__builtin_ctz(nz));
-            nz &= nz - 1U;
-            uint32_t o4 = f[k];
-            while (o4) {
-                const uint64_t p = ((b + k) << 2) + static_cast<uint32_t>(__builtin_ctz(o4));
-                o4 &= o4 - 1U;
-                if (p < lo || p >= end) continue;
-                uint32_t raw;
-                std::memcpy(&raw, g + (p >> 2), 4);        // 3 bytes hold any 8-mer; byte + 3 < gbytes here
-                const uint32_t c = (raw >> ((p & 3ULL) << 1)) & 0xFFFFU;
-                at[n_at] = uint32_t(p - origin); key[n_at] = c;
-                n_at += size_t((present[c >> 6] >> (c & 63U)) & 1ULL);
+    }
+    bool emit(uint64_t b, uint64_t f0, uint64_t f1, uint64_t f2, uint64_t f3) const {
+        const uint8_t* g = reinterpret_cast<const uint8_t*>(bits);
+        for (uint64_t any = f0 | f1 | f2 | f3; any; any &= any - 1) {
+            const unsigned i = std::countr_zero(any);
+            uint32_t raw; std::memcpy(&raw, g + b + i, sizeof(raw));
+            unsigned keep = unsigned((f0 >> i) & 1) | unsigned((f1 >> i) & 1) << 1 |
+                            unsigned((f2 >> i) & 1) << 2 | unsigned((f3 >> i) & 1) << 3;
+            for (; keep; keep &= keep - 1) {
+                const unsigned offset = std::countr_zero(keep);
+                const uint64_t p = 4 * (b + i) + offset;
+                if (p >= lo && p < end && !accept(p, (raw >> (offset * 2)) & 0xffffU)) return false;
             }
         }
-        if (n_at >= BUF && !expand()) return false;
+        return true;
     }
-    for (uint64_t p = std::max(lo, b << 2); p < end; ++p) { probe(p); if (n_at >= BUF && !expand()) return false; }
-    return expand();
+    bool tail(uint64_t b) const {
+        for (uint64_t p = std::max(lo, b * 4); p < end; ++p) {
+            const uint64_t w = p >> 5; const unsigned shift = unsigned(p & 31U) * 2;
+            uint64_t v = bits[w] >> shift;
+            if (shift > 48 && w + 1 < nwords) v |= bits[w + 1] << (64U - shift);
+            if (!accept(p, uint32_t(v & 0xffffU))) return false;
+        }
+        return true;
+    }
+};
+__attribute__((target("avx512f,avx512bw,avx512vbmi")))
+static inline bool vf_scan8_vbmi(const std::vector<uint16_t>& pats, const VfTargets& out) {
+    // The four three-base masks overlap by one, two and one bases.
+    constexpr unsigned offset[] = {0, 2, 3, 5};
+    alignas(64) uint8_t t[4][64]{};
+    unsigned id = 0;
+    for (uint16_t v : pats) if ((out.present[v >> 6] >> (v & 63U)) & 1ULL) {
+        const uint8_t color = uint8_t(1U << (id++ & 7U));
+        for (unsigned j = 0; j < 4; ++j) t[j][(v >> (2 * offset[j])) & 63U] |= color;
+    }
+    const __m512i a = _mm512_load_si512(t[0]), b = _mm512_load_si512(t[1]);
+    const __m512i c = _mm512_load_si512(t[2]), d = _mm512_load_si512(t[3]);
+    const __m512i m4 = _mm512_set1_epi8(15), m2 = _mm512_set1_epi8(3);
+    const uint8_t* g = reinterpret_cast<const uint8_t*>(out.bits);
+    uint64_t p = out.lo >> 2;
+    for (; p * 4 < out.end && p + 64 + 3 <= out.nwords * 8; p += 64) {
+        // Nine adjacent triples at each of 64 byte-aligned origins. The
+        // variable byte permute ignores the top two bits of every byte.
+        __m512i v[9];
+        v[0] = _mm512_loadu_si512(g + p); v[4] = _mm512_loadu_si512(g + p + 1); v[8] = _mm512_loadu_si512(g + p + 2);
+        for (int j : {0, 4}) {
+            v[j + 1] = _mm512_srli_epi16(v[j], 2);
+            v[j + 2] = _mm512_ternarylogic_epi32(m4, _mm512_srli_epi16(v[j], 4), _mm512_slli_epi16(v[j + 4], 4), 0xCA);
+            v[j + 3] = _mm512_ternarylogic_epi32(m2, _mm512_srli_epi16(v[j], 6), _mm512_slli_epi16(v[j + 4], 2), 0xCA);
+        }
+        __mmask64 f[4];
+        for (int i = 0; i < 4; ++i) {
+            const __m512i l = _mm512_and_si512(_mm512_maskz_permutexvar_epi8(UINT64_MAX, v[i], a), _mm512_maskz_permutexvar_epi8(UINT64_MAX, v[i + 2], b));
+            const __m512i r = _mm512_and_si512(_mm512_maskz_permutexvar_epi8(UINT64_MAX, v[i + 3], c), _mm512_maskz_permutexvar_epi8(UINT64_MAX, v[i + 5], d));
+            f[i] = _mm512_test_epi8_mask(l, r);
+        }
+        if ((f[0] | f[1] | f[2] | f[3]) && !out.emit(p, f[0], f[1], f[2], f[3])) return false;
+    }
+    return out.tail(p);
+}
+
+// Each occurrence of an eight-base target at q puts its seven pairs
+// into a 16-bit circular mask at offsets q through q + 6. Rotating the
+// j-th mask back j steps makes a match at offset o keep bit q - o
+// throughout its seven comparisons. Four phases share just ten shuffles
+// per byte lane and bank. The exact 16-bit test in emit decides each hit.
+__attribute__((target("avx2")))
+static inline bool vf_scan8_avx2(const std::vector<uint16_t>& pats, const VfTargets& out) {
+    constexpr unsigned Banks = 2, width = 8 * Banks;
+    uint32_t use[16]{};
+    for (uint16_t v : pats) if ((out.present[v >> 6] >> (v & 63U)) & 1U) {
+        const unsigned q = unsigned(out.head[v]);
+        for (unsigned t = 0; t < 7; ++t) use[(v >> (2 * t)) & 15U] |= 1U << ((q + t) % width);
+    }
+    __m256i table[Banks][10];
+    for (unsigned j = 0; j < 10; ++j) {
+        alignas(16) uint8_t mask[Banks][16];
+        for (unsigned x = 0; x < 16; ++x) {
+            const auto bits = (use[x] | (use[x] << width)) >> (j % width);
+            for (unsigned b = 0; b < Banks; ++b) mask[b][x] = uint8_t(bits >> (8 * b));
+        }
+        for (unsigned b = 0; b < Banks; ++b)
+            table[b][j] = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(mask[b])));
+    }
+    const __m256i nib = _mm256_set1_epi8(15), top = _mm256_set1_epi8(12), bot = _mm256_set1_epi8(3), none = _mm256_setzero_si256();
+    const uint8_t* g = reinterpret_cast<const uint8_t*>(out.bits);
+    uint64_t p = out.lo >> 2;
+    for (; p * 4 < out.end && p + 32 + 3 <= out.nwords * 8; p += 32) {
+        __m256i v[10];
+        const __m256i a[3] = {
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g + p)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g + p + 1)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g + p + 2))
+        };
+        for (int j = 0; j < 3; ++j) {
+            v[4 * j] = _mm256_and_si256(a[j], nib);
+            v[4 * j + 1] = _mm256_and_si256(_mm256_srli_epi16(a[j], 2), nib);
+            if (j < 2) {
+                v[4 * j + 2] = _mm256_and_si256(_mm256_srli_epi16(a[j], 4), nib);
+                v[4 * j + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(a[j], 6), bot), _mm256_and_si256(_mm256_slli_epi16(a[j + 1], 2), top));
+            }
+        }
+        __m256i o[4] = {none, none, none, none};
+        for (unsigned b = 0; b < Banks; ++b) {
+            __m256i m[10];
+            for (int j = 0; j < 10; ++j) m[j] = _mm256_shuffle_epi8(table[b][j], v[j]);
+            const __m256i middle = _mm256_and_si256(_mm256_and_si256(m[3],m[4]), _mm256_and_si256(m[5],m[6]));
+            const __m256i l = _mm256_and_si256(m[1],m[2]), r = _mm256_and_si256(m[7],m[8]);
+            o[0] = _mm256_or_si256(o[0],_mm256_and_si256(middle,_mm256_and_si256(l,m[0])));
+            o[1] = _mm256_or_si256(o[1],_mm256_and_si256(middle,_mm256_and_si256(l,m[7])));
+            o[2] = _mm256_or_si256(o[2],_mm256_and_si256(middle,_mm256_and_si256(r,m[2])));
+            o[3] = _mm256_or_si256(o[3],_mm256_and_si256(middle,_mm256_and_si256(r,m[9])));
+        }
+        const __m256i any = _mm256_or_si256(_mm256_or_si256(o[0],o[1]),_mm256_or_si256(o[2],o[3]));
+        if (!_mm256_testz_si256(any,any)) {
+            uint32_t f[4];
+            for (int j = 0; j < 4; ++j) f[j] = ~uint32_t(_mm256_movemask_epi8(_mm256_cmpeq_epi8(o[j],none)));
+            if (!out.emit(p,f[0],f[1],f[2],f[3])) return false;
+        }
+    }
+    return out.tail(p);
 }
 
 // Score change of linking hit i after eight hits j, the chain code's gain and penalty terms. `ok` marks legal links,

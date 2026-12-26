@@ -98,11 +98,67 @@ public:
         return allele;
     }
 
+    // One read, seen alone: the odds that it is the sample's own vs foreign.
+    static double own_odds(uint16_t v, double allele) { const auto [z, a] = lift(v); return (1.0 - allele) * z + allele * a; }
+
+    // Per-cell leave-top-2-loci-out test for private somatic hypermutation / allelic divergence (e.g., B-cell IgV heavy+light).
+    // If all OTHER single-gene loci in the cell (>= 4 own genes, >= 8 own reads) plus any multi-gene reads remain own-species,
+    // 1-2 concentrated single-gene unlike loci receive a smooth posterior weight w = (1 - rest_share) / (1 - rest_share + 4 * rest_share).
+    static std::vector<double> cell_private_loci(
+        const std::vector<std::pair<uint16_t, float>>& reads,
+        const std::vector<uint32_t>& genes
+    ) {
+        std::map<uint32_t, std::pair<uint32_t, uint32_t>> by_gene;  // single gene id -> {own_cnt, unlike_cnt}
+        for (size_t i = 0; i < reads.size(); ++i) {
+            if (genes[i] == UINT32_MAX || !Evidence::from(reads[i].first).asked()) continue;
+            auto& p = by_gene[genes[i]];
+            if (own_odds(reads[i].first, reads[i].second) < 1.0) p.second++;
+            else p.first++;
+        }
+        // Top 2 unlike genes (deterministic tie-break by smaller gene id)
+        uint32_t top1 = UINT32_MAX, top2 = UINT32_MAX, u1 = 0, u2 = 0;
+        for (const auto& [g, oc] : by_gene) {
+            if (oc.second > u1) { top2 = top1; u2 = u1; top1 = g; u1 = oc.second; }
+            else if (oc.second > u2) { top2 = g; u2 = oc.second; }
+        }
+        if (u1 < 2) return {};
+        uint32_t rest_own = 0, n_own_genes = 0;
+        for (const auto& [g, oc] : by_gene) {
+            if (g == top1 || (u2 >= 2 && g == top2)) continue;
+            if (oc.first > 0) { rest_own += oc.first; n_own_genes++; }
+        }
+        if (n_own_genes < 4 || rest_own < 8) return {};
+        std::vector<std::pair<uint16_t, float>> rest_reads;
+        rest_reads.reserve(reads.size());
+        for (size_t i = 0; i < reads.size(); ++i) {
+            if (genes[i] == top1 || (u2 >= 2 && genes[i] == top2)) continue;
+            rest_reads.push_back(reads[i]);
+        }
+        const double rest_share = foreign_share(rest_reads);
+        // Smooth continuous posterior weight (zero discontinuous cutoff): near 1 when rest of cell is own-species,
+        // decays smoothly toward 0 as rest_share rises (e.g. ~0.96 at 0.01, ~0.20 at 0.50 doublet, ~0.002 at 0.99 wrong-species).
+        const double w = (1.0 - rest_share) / (1.0 - rest_share + 4.0 * rest_share);
+        if (w <= 1e-4) return {};
+        std::vector<double> apart(reads.size(), 0.0);
+        for (size_t i = 0; i < reads.size(); ++i) {
+            if ((genes[i] == top1 || (u2 >= 2 && genes[i] == top2)) &&
+                Evidence::from(reads[i].first).asked() &&
+                own_odds(reads[i].first, reads[i].second) < 1.0) {
+                apart[i] = w;
+            }
+        }
+        return apart;
+    }
+
     // The share of foreign reads in one cell (or one sample), given each read's evidence and its gene's allele share.
-    static double foreign_share(const std::vector<std::pair<uint16_t, float>>& reads) {
+    static double foreign_share(const std::vector<std::pair<uint16_t, float>>& reads, const std::vector<double>& apart = {}) {
         std::map<std::pair<uint16_t, float>, double> count;
         double total = 2.0, share = 0.5;
-        for (const auto& r : reads) if (Evidence::from(r.first).asked()) { count[r] += 1.0; total += 1.0; }
+        for (size_t i = 0; i < reads.size(); ++i) if (Evidence::from(reads[i].first).asked()) {
+            const double n = apart.empty() ? 1.0 : 1.0 - apart[i];
+            count[reads[i]] += n;
+            total += n;
+        }
         for (int round = 0; round < 1000 && !count.empty(); ++round) {
             double other = 1.0;
             for (const auto& [r, c] : count) other += c * foreign(r.first, r.second, share);
@@ -112,7 +168,7 @@ public:
         }
         return share;
     }
-    static bool kept(uint16_t evidence, float allele, double share) { return !Evidence::from(evidence).asked() || foreign(evidence, allele, share) <= 0.5; }
+    static bool kept(uint16_t evidence, float allele, double share, double apart = 0.0) { return !Evidence::from(evidence).asked() || (1.0 - apart) * foreign(evidence, allele, share) <= 0.5; }
 
     // Error rate (as a quality) of reads whose qualities say nothing. Read by read, a sample that is foreign throughout looks
     // like a poor instrument. Place by place it does not: errors fall anywhere, but a difference between two genomes is seen
@@ -160,8 +216,7 @@ private:
         return {power[v & 0xFFU], power[v >> 8]};
     }
     static double foreign(uint16_t v, double allele, double share) {
-        const auto [z, a] = lift(v);
-        return share / (share + (1.0 - share) * ((1.0 - allele) * z + allele * a));
+        return share / (share + (1.0 - share) * own_odds(v, allele));
     }
     void build() {
         const double top = 0.75, low = 1e-4, step = std::pow(top / low, 1.0 / double(J - 1));
