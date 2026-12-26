@@ -245,6 +245,10 @@ v = Vernier.from_reference("genome.fa", "genes.gtf", n_threads=32, save_index_pa
 
 # Blind chemistry detection + splice-aware mapping + quantification
 # (multi-lane: pass ([lane1_R1, lane2_R1], [lane1_R2, lane2_R2]))
+# Paired FASTQ mapping requires matching IDs in order (before the first space/tab).
+# Ignores terminal /1 or /2, or .1/.2 on numeric SRR/ERR/DRR accession.spot IDs.
+# Other differences (e.g. x/1_TAG vs x/2_TAG, or /1 vs /3) now stop mapping.
+# Use matching IDs across mates and distinct IDs across lanes; roles aren't checked.
 adata_raw = v.map_and_quantify(["sample_R1.fastq.gz", "sample_R2.fastq.gz"])
 
 # Ambient-preserving handoff

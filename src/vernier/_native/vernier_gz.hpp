@@ -25,6 +25,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #if defined(__x86_64__)
@@ -955,17 +956,20 @@ public:
     }
     void take(size_t n) { cur += n; }
 
+    std::string_view read_id(size_t i) const {
+        const char *a, *b;
+        line(4 * (cur + i), a, b);
+        if (a < b && *a == '@') ++a;
+        const char* end = static_cast<const char*>(std::memchr(a, ' ', static_cast<size_t>(b - a)));
+        if (end) b = end;
+        end = static_cast<const char*>(std::memchr(a, '\t', static_cast<size_t>(b - a)));
+        return {a, static_cast<size_t>((end ? end : b) - a)};
+    }
+
     // The i-th record not yet taken, as GzFastqReader::next_read_fast returns it.
     void load(size_t i, bool need_id, bool need_qual, std::string& id, std::string& seq, std::string& qual) const {
         const size_t l = 4 * (cur + i);
-        if (need_id) {
-            const char *a, *b;
-            line(l, a, b);
-            if (a < b && *a == '@') ++a;
-            const char* e = a;
-            while (e < b && *e != ' ' && *e != '\t') ++e;
-            id.assign(a, static_cast<size_t>(e - a));
-        }
+        if (need_id) id = read_id(i);
         const char *a, *b;
         line(l + 1, a, b);
         seq.assign(a, static_cast<size_t>(b - a));
@@ -1049,6 +1053,31 @@ public:
             if ((na == 0) != (nb == 0)) throw std::runtime_error("Paired FASTQ record count mismatch (R1/R2 desync or truncated mate)");
             if (na > 0) return std::min(na, nb);
             a.reset(); b.reset();
+        }
+    }
+    // Compare ID tokens, allowing legacy /1, /2 and SRA accession.spot.mate.
+    void check_names(size_t i, const std::string& p1, const std::string& p2) const {
+        const auto id1 = a->read_id(i), id2 = b->read_id(i);
+        if (id1 == id2) return;
+        auto stem = [](std::string_view id) {
+            if (id.size() > 2 && (id.ends_with("/1") || id.ends_with("/2"))) {
+                id.remove_suffix(2);
+            } else if ((id.ends_with(".1") || id.ends_with(".2")) &&
+                       (id.starts_with("SRR") || id.starts_with("ERR") || id.starts_with("DRR"))) {
+                const size_t dot = id.find('.', 3);
+                const size_t mate = id.size() - 2;
+                // A single dot marks the spot; strip only a separate mate number.
+                if (dot > 3 && dot < mate - 1 &&
+                    id.substr(3, dot - 3).find_first_not_of("0123456789") == std::string_view::npos &&
+                    id.substr(dot + 1, mate - dot - 1).find_first_not_of("0123456789") == std::string_view::npos) {
+                    id.remove_suffix(2);
+                }
+            }
+            return id;
+        };
+        if (stem(id1) != stem(id2)) {
+            throw std::runtime_error("Paired FASTQ read name mismatch: " + p1 + " vs " + p2 +
+                                     "; check mate file and read order");
         }
     }
     size_t file() const { return fi - 1; }
