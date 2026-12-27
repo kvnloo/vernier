@@ -3586,6 +3586,7 @@ const char* vernier_map_and_quantify_paired_ex(
                     uint8_t q_lo = 255, q_hi = 0; uint64_t q_cnt = 0;
                     while (pre.size() < 64 && (max_reads == 0 || total_reads < max_reads)) {
                         if (pairs.ready(1) == 0) break;
+                        pairs.check_names(0, r1_paths[pairs.file()], r2_paths[pairs.file()]);
                         pairs.a->load(0, write_sam, true, id1, s1, q1);
                         pairs.b->load(0, need_id2, true, id2, s2, q2);
                         pairs.take(1);
@@ -3613,9 +3614,12 @@ const char* vernier_map_and_quantify_paired_ex(
                     if (n == 0) break;
                     n = std::min(n, (limit - dst.size() + per_pair - 1) / per_pair);
                     if (max_reads > 0) n = std::min<size_t>(n, static_cast<size_t>(max_reads - total_reads));
-                    const std::string cell_label = file_stem(r1_paths[pairs.file()]);
+                    const auto& path1 = r1_paths[pairs.file()];
+                    const auto& path2 = r2_paths[pairs.file()];
+                    const std::string cell_label = file_stem(path1);
                     const auto* slots = schedule.take(n);
                     for (size_t i = 0; i < n; ++i) {
+                        pairs.check_names(i, path1, path2);
                         pairs.a->load(i, write_sam, true, id1, s1, q1);
                         pairs.b->load(i, need_id2, true, id2, s2, q2);
                         emit_pair_into(dst, cell_label, id1, s1, q1, id2, s2, q2, mhp_ptr, cb_tmp, umi_tmp, umiq_tmp,
