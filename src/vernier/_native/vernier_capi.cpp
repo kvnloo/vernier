@@ -1286,6 +1286,17 @@ static void load_whitelist_file(const char* wl_path, std::unordered_set<std::str
     }
 }
 
+#if defined(__GLIBC__)
+static inline void vernier_pin_glibc_mmap_threshold() {
+    // Prevent glibc's dynamic M_MMAP_THRESHOLD ratchet (128 KiB -> 32 MiB) from pinning
+    // transient probe/mapping buffers on non-main worker arenas instead of munmap()-ing them.
+    static const int pinned = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    (void)pinned;
+}
+#else
+static inline void vernier_pin_glibc_mmap_threshold() {}
+#endif
+
 extern "C" {
 
 void* vernier_create() { return new VernierHandle(); }
@@ -1302,6 +1313,7 @@ int vernier_save(void* h, const char* path) {
 }
 
 int vernier_load(void* h, const char* path) {
+    vernier_pin_glibc_mmap_threshold();
     try { static_cast<VernierHandle*>(h)->idx.load(path); return 0; }
     catch (const std::exception& e) { std::cerr << "[VERNIER ERROR] " << e.what() << std::endl; return -1; }
 }
@@ -2274,6 +2286,7 @@ int vernier_probe_fastqs(
     char** stats_json_out,
     char** pilot_blob_out
 ) {
+    vernier_pin_glibc_mmap_threshold();
     if (stats_json_out) *stats_json_out = nullptr;
     if (pilot_blob_out) *pilot_blob_out = nullptr;
     if (max_reads == 0) max_reads = 100000;
@@ -3038,8 +3051,9 @@ const char* vernier_map_and_quantify_paired_ex(
             if (!projection->begin(nt, mol_acc.spill_prefix)) projection.reset();
             if (projection && !write_sam && !compute_isoforms) schedule.begin(idx.genome.bits.size() * sizeof(uint64_t));
         };
+        PacketTeam workers(nt);
         const auto merge_words = [&] {
-            if (projection && !projection->merge(nt)) projection.reset();
+            if (projection && !projection->merge(workers)) projection.reset();
         };
         SharedSample voters;
         const auto calibrate = [&](const std::vector<std::string>& pilot) {
@@ -3051,6 +3065,8 @@ const char* vernier_map_and_quantify_paired_ex(
             if (projection) projection->check();
             calibration_reads = pilot;
         };
+        struct alignas(64) Counts { uint64_t mapped, assigned, spliced, unspliced, ambiguous; };
+        std::vector<Counts> counts{static_cast<size_t>(nt)};
         auto process_batch = [&](PairBatch& batch) {
             if (batch.empty()) return;
             // CIGARs and transcript lists are not kept in the cache.
@@ -3064,9 +3080,9 @@ const char* vernier_map_and_quantify_paired_ex(
             uint64_t bm = 0, bg = 0, bs = 0, bu = 0, ba = 0;
             const char* bdata = batch.data.data();
             const size_t nrec = batch.size();
-            #pragma omp parallel num_threads(nt) reduction(+:bm,bg,bs,bu,ba)
-            {
-                int tid = omp_get_thread_num();
+            std::atomic<size_t> next{0};
+            workers.run([&](int tid) {
+                uint64_t bm = 0, bg = 0, bs = 0, bu = 0, ba = 0;
                 auto& ar = tls_b[tid];
                 ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
                 ar.umi_base_cnt[0] = ar.umi_base_cnt[1] = ar.umi_base_cnt[2] = ar.umi_base_cnt[3] = 0;
@@ -3082,8 +3098,11 @@ const char* vernier_map_and_quantify_paired_ex(
                 ReadCache::Result res[GROUP];
                 bool known[GROUP], eligible[GROUP];
                 static thread_local VernierIndex::ReadSeeds grp[GROUP];
-                #pragma omp for schedule(dynamic, 2)
-                for (size_t g0 = 0; g0 < nrec; g0 += GROUP) {
+                // Claim the same pair of prefetch groups as one unit.
+                for (;;) {
+                    const size_t lo = next.fetch_add(2 * GROUP, std::memory_order_relaxed);
+                    if (lo >= nrec) break;
+                    for (size_t g0 = lo; g0 < std::min(lo + 2 * GROUP, nrec); g0 += GROUP) {
                 const size_t g_n = std::min(GROUP, nrec - g0);
                 auto strand_of = [&](size_t g) -> int8_t { const int8_t st = batch.recs[g0 + g].read_strand; return (st == 99) ? cal.inferred_strand : st; };
                 for (size_t g = 0; g < g_n; ++g) {
@@ -3192,6 +3211,11 @@ const char* vernier_map_and_quantify_paired_ex(
                     }
                 }
                 }
+                }
+                counts[tid] = {bm, bg, bs, bu, ba};
+            });
+            for (const auto& x : counts) {
+                bm += x.mapped; bg += x.assigned; bs += x.spliced; bu += x.unspliced; ba += x.ambiguous;
             }
             mapped_reads += bm; gene_assigned += bg; n_spliced += bs; n_unspliced += bu; n_ambig += ba;
             if (projection) projection->check();
@@ -3253,8 +3277,8 @@ const char* vernier_map_and_quantify_paired_ex(
                 ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
                 if (write_sam && !tls_sam[t_i].empty()) { sam_out << tls_sam[t_i]; tls_sam[t_i].clear(); }
             }
-            #pragma omp parallel for num_threads(std::min<int>(nt, MolAccumulator::N_SHARDS)) schedule(static)
-            for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
+            workers.ranges(MolAccumulator::N_SHARDS, [&](size_t, size_t first, size_t last) {
+                for (size_t sh = first; sh < last; ++sh) {
                 const auto& stg = stage_shards[sh];
                 if (stg.empty()) continue;
                 auto& cm = mol_acc.cb_counts_sh[sh];
@@ -3264,7 +3288,8 @@ const char* vernier_map_and_quantify_paired_ex(
                     auto& buf = mol_acc.shard_bufs[sh];
                     buf.insert(buf.end(), stg.begin(), stg.end());
                 }
-            }
+                }
+            });
             mol_acc.total_recs += bg;
             if (!mol_acc.spilled && mol_acc.total_recs >= mol_acc.spill_threshold) {
                 for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
@@ -3549,9 +3574,6 @@ const char* vernier_map_and_quantify_paired_ex(
             const int gz_beside = (nt >= 2) ? std::max(1, nt / 8) : 0, gz_alone = (nt >= 2) ? std::max(1, nt / 2) : 0;
             FastqPairs<GzFastqReader> pairs(r1_paths.size(), [&](size_t i, int mate) { return open_blocks(mate ? r2_paths[i] : r1_paths[i], gz_beside); });
             const bool need_id2 = write_sam && (is_smartseq || is_ss3);
-            const int parse_nt = std::clamp(nt / 4, 1, 8);
-            std::vector<PairBatch> parts(static_cast<size_t>(parse_nt));
-
             auto fill_next = [&](PairBatch& dst, MinHashPilot* mhp_ptr) {
                 dst.clear();
                 dst.first = 1 + total_reads / BATCH;
@@ -3586,36 +3608,18 @@ const char* vernier_map_and_quantify_paired_ex(
                 }
                 const size_t per_pair = (is_smartseq || is_ss3) ? 2 : 1;
                 while (dst.size() < limit && (max_reads == 0 || total_reads < max_reads)) {
-                    size_t n = pairs.ready(any_stream ? 1 : 2 * parse_nt);
+                    size_t n = pairs.ready(1);
                     if (n == 0) break;
                     n = std::min(n, (limit - dst.size() + per_pair - 1) / per_pair);
                     if (max_reads > 0) n = std::min<size_t>(n, static_cast<size_t>(max_reads - total_reads));
                     const std::string cell_label = file_stem(r1_paths[pairs.file()]);
                     const auto* slots = schedule.take(n);
-                    const int T = (mhp_ptr || n < 4096) ? 1 : parse_nt;
-                    uint64_t c_umi = 0, c_int = 0;
-                    std::exception_ptr perr = nullptr;
-                    #pragma omp parallel for num_threads(T) schedule(static, 1) reduction(+:c_umi,c_int)
-                    for (int t = 0; t < T; ++t) {
-                        PairBatch& out = (T == 1) ? dst : parts[static_cast<size_t>(t)];
-                        if (T > 1) out.clear();
-                        std::string i1, r1, k1, i2, r2, k2, cb_t, umi_t, umiq_t;
-                        uint64_t lu = 0, li = 0;
-                        try {
-                            for (size_t i = n * static_cast<size_t>(t) / static_cast<size_t>(T); i < n * static_cast<size_t>(t + 1) / static_cast<size_t>(T); ++i) {
-                                pairs.a->load(i, write_sam, true, i1, r1, k1);
-                                pairs.b->load(i, need_id2, true, i2, r2, k2);
-                                emit_pair_into(out, cell_label, i1, r1, k1, i2, r2, k2, mhp_ptr, cb_t, umi_t, umiq_t, lu, li, slots ? slots[i] : 0);
-                            }
-                        } catch (...) {
-                            #pragma omp critical(vernier_parse_err)
-                            { if (!perr) perr = std::current_exception(); }
-                        }
-                        c_umi += lu; c_int += li;
+                    for (size_t i = 0; i < n; ++i) {
+                        pairs.a->load(i, write_sam, true, id1, s1, q1);
+                        pairs.b->load(i, need_id2, true, id2, s2, q2);
+                        emit_pair_into(dst, cell_label, id1, s1, q1, id2, s2, q2, mhp_ptr, cb_tmp, umi_tmp, umiq_tmp,
+                                       n_umi_reads, n_internal_reads, slots ? slots[i] : 0);
                     }
-                    if (perr) std::rethrow_exception(perr);
-                    if (T > 1) for (int t = 0; t < T; ++t) dst.append(parts[static_cast<size_t>(t)]);
-                    n_umi_reads += c_umi; n_internal_reads += c_int;
                     total_reads += n;
                     pairs.take(n);
                 }
@@ -3643,15 +3647,12 @@ const char* vernier_map_and_quantify_paired_ex(
                 start_plan();
                 auto sample = [&](size_t n, const Blocks& cdna, const Blocks* tech) {
                     uint32_t* tags = schedule.extend(n);
-                    #pragma omp parallel num_threads(nt)
-                    {
-                        const size_t tid = static_cast<size_t>(omp_get_thread_num());
+                    workers.ranges(n, [&](size_t tid, size_t first, size_t last) {
                         MinHashPilot& lm = tls_mhp[tid];
                         uint64_t loc_acgt = tls_umi_acgt[tid];
                         uint8_t loc_any = tls_umi_any[tid];
                         std::string id, s, q, t;
-                        #pragma omp for schedule(static)
-                        for (size_t i = 0; i < n; ++i) {
+                        for (size_t i = first; i < last; ++i) {
                             bool t_loaded = false;
                             if (tech && __builtin_expect(full_umi_mask != 0ULL && loc_acgt != full_umi_mask, 0)) {
                                 tech->load(i, false, false, id, t, q);
@@ -3681,7 +3682,7 @@ const char* vernier_map_and_quantify_paired_ex(
                         }
                         tls_umi_acgt[tid] = loc_acgt;
                         tls_umi_any[tid] = loc_any;
-                    }
+                    });
                     merge_words();
                     seen += n;
                 };
@@ -3689,7 +3690,7 @@ const char* vernier_map_and_quantify_paired_ex(
                 if (use_mol_dedup) {
                     FastqPairs<GzFastqReader> pp(cdna_paths.size(), [&](size_t i, int mate) { return open_blocks(mate ? tech_paths[i] : cdna_paths[i], gz_alone); });
                     while (max_reads == 0 || seen < max_reads) {
-                        const size_t n = upto(pp.ready(nt));
+                        const size_t n = upto(pp.ready(1));
                         if (n == 0) break;
                         sample(n, *pp.a, pp.b.get());
                         pp.take(n);
@@ -3698,7 +3699,7 @@ const char* vernier_map_and_quantify_paired_ex(
                     for (const auto& p : cdna_paths) {
                         const auto one = open_blocks(p, gz_alone);
                         while (max_reads == 0 || seen < max_reads) {
-                            const size_t n = upto(one->ready(nt));
+                            const size_t n = upto(one->ready(1));
                             if (n == 0) break;
                             sample(n, *one, nullptr);
                             one->take(n);
@@ -3733,24 +3734,21 @@ const char* vernier_map_and_quantify_paired_ex(
             }
             bool discard_first = limit < BATCH;
 
-            struct ThreadJoiner {
-                std::thread th;
-                ~ThreadJoiner() { if (th.joinable()) th.join(); }
-            };
-            std::exception_ptr io_err = nullptr;
+            // One reader for the call, rather than a new reader and nested
+            // OpenMP team for every packet. A handoff joins both tasks,
+            // including on exceptions, before the input buffers are swapped.
+            PacketTeam pipeline(nt > 1 ? 2 : 1);
             while (!cur_batch.empty()) {
-                {
-                    ThreadJoiner reader_th{std::thread([&]() {
-                        try { fill_next(next_batch, nullptr); } catch (...) { io_err = std::current_exception(); }
-                    })};
-                    process_batch(cur_batch);
-                }
-                if (io_err) std::rethrow_exception(io_err);
+                pipeline.run([&](int worker) {
+                    if (worker == 0) process_batch(cur_batch);
+                    if (worker != 0 || nt == 1) fill_next(next_batch, nullptr);
+                });
                 cur_batch.swap(next_batch);
                 if (discard_first) { next_batch = PairBatch{}; discard_first = false; }
             }
         }
 
+        workers.close();
         mol_acc.merge_shard_cb_counts();
         double map_sec = omp_get_wtime() - t0;
         // Memory that only mapping needed, the index included, goes back before quantification asks for its own.

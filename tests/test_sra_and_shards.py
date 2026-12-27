@@ -366,3 +366,24 @@ def test_live_sra_omp_thread_limit_no_silent_drop_and_probe_sra_fields(tmp_path:
     )
     assert p2.returncode == 0, p2.stderr
     _assert_exact_anndata_parity(ad.read_h5ad(out1), ad.read_h5ad(out8_lim2))
+
+
+def test_sra_relative_path_canonicalized_and_diagnostic_hint(tmp_path, monkeypatch):
+    """Relative .sra paths are canonicalized via realpath() and open failures surface rc_db + VDB_CONFIG hint."""
+    from vernier._native_bridge import probe_fastqs_native
+
+    fake_sra = tmp_path / "rel_test.sra"
+    fake_sra.write_bytes(b"NOT_AN_SRA_ARCHIVE_HEADER_0123456789")
+    monkeypatch.chdir(tmp_path)
+    msg = ""
+    try:
+        res = probe_fastqs_native(["rel_test.sra"], max_reads=100)
+        msg = str(res)
+    except RuntimeError as exc:
+        msg = str(exc)
+    if "could not be loaded" in msg:
+        assert "libncbi-vdb" in msg
+    else:
+        assert str(fake_sra.resolve()) in msg
+        assert "rc_db=0x" in msg
+        assert "VDB_CONFIG" in msg

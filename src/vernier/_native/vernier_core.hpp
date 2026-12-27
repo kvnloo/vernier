@@ -5759,7 +5759,7 @@ static inline AlignmentResult align_seeded(
     size_t n_first = 0;
     for (int o = 0; o < 2; ++o) {
         const int dir = o ? (1 - first) : first;
-        idx.build_anchors_repeats(syncs[dir], work[dir], bar);
+        idx.build_anchors_repeats(syncs[dir], work[dir], bar, rs.projection);
         if (!work[dir].out.empty()) {
             const size_t prev_n = arena.refs.size();
             chain_anchors_arena(work[dir].out, idx.gtf, idx.genome, arena, dir, 16, bar);

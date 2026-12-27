@@ -2,7 +2,11 @@
 // The calibration pass over a seekable library can also tell us which lists of
 // reference positions to bring into memory. A mark is only a caching hint. All
 // keys, including a shuffled read's seeds, still see the complete index.
+#include "vernier_team.hpp"
 #include <array>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <atomic>
 #include <bit>
 #include <cerrno>
@@ -691,11 +695,11 @@ public:
         for (auto& v : incoming) v.resize(n);
         return true;
     }
-    bool merge(int nt) {
-        (void)nt;
-        size_t bytes = 0;
-        #pragma omp parallel for num_threads(nt) reduction(+:bytes) schedule(static)
-        for (size_t i = 0; i < bins.size(); ++i) {
+
+    bool merge(int nt) { PacketTeam team(nt); return merge(team); }
+    bool merge(PacketTeam& team) {
+        team.ranges(bins.size(), [&](size_t, size_t first, size_t last) {
+            for (size_t i = first; i < last; ++i) {
             auto& bin = bins[i];
             for (auto& in : incoming) {
                 const auto& part = in[i];
@@ -709,8 +713,10 @@ public:
                 }
                 in[i].clear();
             }
-            bytes += bin.slots.size() * sizeof(Slot);
-        }
+            }
+        });
+        size_t bytes = 0;
+        for (const auto& bin : bins) bytes += bin.slots.size() * sizeof(Slot);
         // The next doubling holds the old and the new tables together. Stop while
         // that still fits in what mapping the complete index would take.
         return bytes < idx.mmap_size / 3;
@@ -801,6 +807,12 @@ public:
         }
         if (!keys) return false;
         if (bucket != nb) throw std::runtime_error("Invalid VERNIER bucket offset");
+        // Neither fingerprints nor the bucket map are live in the next
+        // pass, which follows repeat positions through the packed genome.
+        idx.release_resident();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
         index_frequent(nt);
         idx.release_resident();
         std::vector<uint64_t>().swap(marked);
@@ -918,6 +930,9 @@ public:
         }
         index_pairs();
         idx.release_resident();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
         return true;
     }
     // All unseen words, including decoys, follow the same complete-key test

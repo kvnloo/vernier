@@ -2,6 +2,16 @@
 
 All notable changes to VERNIER. Historical v0.4.x–v0.5.1 numbers come from [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.5.2+ deltas come from the release verification tables and release notes.
 
+## v0.9.5 (2026-12-27)
+
+### Performance & Memory
+- **Persistent non-spinning `PacketTeam` executor (`src/vernier/_native/vernier_team.hpp`):** Replaced OpenMP busy-spinning inside mapping and projection loops with a portable C++20 worker team (`std::thread`, `std::mutex`, `std::condition_variable`, zero OS-specific syscalls, zero numeric literals). Speeds up aggregate 16-thread Open-7 mapping from 808.0 s to 580.8 s (1.39x faster; faster on 7/7 libraries) with exact bit-for-bit parity (`max |dX| = 0.0`, `max |dp| = 0.0` across all 7 Open-7 datasets).
+- **Glibc `M_MMAP_THRESHOLD` pinning (`src/vernier/_native/vernier_capi.cpp`):** Pinned glibc `M_MMAP_THRESHOLD` to 128 KiB on Linux at probe and index-load entry so large transient probe and worker buffers return immediately to the OS via `munmap()`. Reduces Open-7 peak RSS from 2496.7 MB to 2062.3 MB (-434.4 MB; lower by 317-539 MB on all 7 libraries, 6/7 below 2.0 GiB).
+
+### Reliability & Diagnostics
+- **Relative `.sra` path canonicalization (`src/vernier/_native/vernier_sra.hpp`):** Canonicalizes local `.sra` paths with POSIX `realpath()` before calling `libncbi-vdb` and reports numeric `rc_db`/`rc_tbl` codes with a `/etc/ncbi/default.kfg` / `VDB_CONFIG` hint for reference-compressed alignment-sorted cSRA archives.
+- **Build & verification:** Added `vernier_team.hpp` to `setup.py` extension dependencies, added native ASan+UBSan+TSan test `tests/native/check_packet_team.cpp`, added `tests/test_v095_packet_team_parity.py`, and added `test_sra_relative_path_canonicalized_and_diagnostic_hint` in `tests/test_sra_and_shards.py`.
+
 ## v0.9.1 (2026-12-25)
 
 ### Memory, Portability & Backward Compatibility

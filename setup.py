@@ -67,6 +67,7 @@ def _make_extensions() -> list[Extension]:
             sources=["src/vernier/_native/vernier_capi.cpp"],
             depends=[
                 "src/vernier/_native/vernier_core.hpp",
+        "src/vernier/_native/vernier_team.hpp",
                 "src/vernier/_native/vernier_fast.hpp",
                 "src/vernier/_native/vernier_gz.hpp",
                 "src/vernier/_native/vernier_quant.hpp",

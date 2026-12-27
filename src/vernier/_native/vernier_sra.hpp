@@ -3,6 +3,8 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <climits>
+#include <unordered_set>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -263,20 +265,34 @@ struct SraCursor {
             vdb = nullptr;
             throw std::runtime_error("libncbi-vdb: VDBManagerMakeRead failed");
         }
-        VdbLib::rc_t rc_db = lib.VDBManagerOpenDBRead(mgr, &db, nullptr, "%s", path.c_str());
+        std::string open_path = path;
+#if !defined(_WIN32)
+        if (char* rp_buf = ::realpath(path.c_str(), nullptr)) {
+            open_path.assign(rp_buf);
+            std::free(rp_buf);
+        }
+#endif
+        VdbLib::rc_t rc_db = lib.VDBManagerOpenDBRead(mgr, &db, nullptr, "%s", open_path.c_str());
         if (rc_db == 0 && db) {
-            if (lib.VDatabaseOpenTableRead(db, &tbl, "SEQUENCE") != 0 || !tbl) {
+            VdbLib::rc_t rc_seq = lib.VDatabaseOpenTableRead(db, &tbl, "SEQUENCE");
+            if (rc_seq != 0 || !tbl) {
                 if (db) { lib.VDatabaseRelease(db); db = nullptr; }
                 if (mgr) { lib.VDBManagerRelease(mgr); mgr = nullptr; }
                 vdb = nullptr;
-                throw std::runtime_error("libncbi-vdb: cannot open SEQUENCE table in .sra archive: " + path);
+                char hbuf[32]; std::snprintf(hbuf, sizeof(hbuf), "0x%08x", rc_seq);
+                throw std::runtime_error("libncbi-vdb: cannot open SEQUENCE table in .sra archive (rc=" + std::string(hbuf) + "): " + open_path);
             }
         } else {
             db = nullptr;
-            if (lib.VDBManagerOpenTableRead(mgr, &tbl, nullptr, "%s", path.c_str()) != 0 || !tbl) {
+            VdbLib::rc_t rc_tbl = lib.VDBManagerOpenTableRead(mgr, &tbl, nullptr, "%s", open_path.c_str());
+            if (rc_tbl != 0 || !tbl) {
                 if (mgr) { lib.VDBManagerRelease(mgr); mgr = nullptr; }
                 vdb = nullptr;
-                throw std::runtime_error("libncbi-vdb: cannot open .sra archive (corrupt or not an SRA file): " + path);
+                char hbuf[64]; std::snprintf(hbuf, sizeof(hbuf), "rc_db=0x%08x, rc_tbl=0x%08x", rc_db, rc_tbl);
+                throw std::runtime_error(
+                    "libncbi-vdb: cannot open .sra archive (" + std::string(hbuf) +
+                    "; for alignment-sorted cSRA ensure /etc/ncbi/default.kfg or VDB_CONFIG is configured): " + open_path
+                );
             }
         }
 

@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.9.1** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.9.5** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
@@ -30,6 +30,23 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 83.6 s (16 threads) into 3.34 GB (SI) (3,181.0 MiB) on disk, with 4.5×–8.2× lower peak RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.9.5
+
+- **Non-spinning persistent packet executor (`PacketTeam`):** Replaces OpenMP busy-spinning inside projection and mapping packet loops with a portable C++20 `std::thread` + `std::condition_variable` worker pool (`src/vernier/_native/vernier_team.hpp`, zero OS-specific syscalls, zero numeric constants). Cuts aggregate 16-thread Open-7 wall time from 808.0 s to 580.8 s (1.39× faster; faster on 7/7 libraries) with bit-for-bit identical count matrices and `p_cell` posteriors (`max |dX| = 0.0`, `max |dp| = 0.0` across all 7 libraries).
+- **Sub-2 GiB peak memory via glibc `M_MMAP_THRESHOLD` pinning:** Pins glibc's `M_MMAP_THRESHOLD` to 128 KiB on Linux at probe and index-load entry so large transient probe and worker buffers return immediately to the OS via `munmap()` instead of ratcheting to 32 MiB on worker arenas. Cuts Open-7 peak RSS from 2496.7 MB to 2062.3 MB (-434.4 MB, lower by 317–539 MB on all 7 libraries; 6/7 below 2.0 GiB).
+- **Relative `.sra` path canonicalization & alignment-sorted cSRA diagnostics:** Canonicalizes local `.sra` paths with POSIX `realpath()` before calling `libncbi-vdb` and surfaces numeric `rc_db`/`rc_tbl` codes alongside a `/etc/ncbi/default.kfg` / `VDB_CONFIG` configuration hint when opening reference-compressed cSRA archives.
+
+| Open-7 dataset (16 threads, same VM) | v0.9.1 wall (s) | v0.9.5 wall (s) | Speedup | v0.9.1 RSS (MB) | v0.9.5 RSS (MB) | Max diff |
+|---|---:|---:|---:|---:|---:|---:|
+| cb-10xv2-5cl | 126.8 | 85.1 | 1.49× | 2261.8 | 1843.7 | 0.0 |
+| cb-celseq2-5cl | 168.0 | 115.6 | 1.45× | 2496.7 | 2020.4 | 0.0 |
+| cb-dropseq-mix | 81.9 | 65.5 | 1.25× | 2248.5 | 1912.1 | 0.0 |
+| cb-sortseq-mix | 72.0 | 51.0 | 1.41× | 2280.4 | 1741.2 | 0.0 |
+| tenx-5p-v2-pbmc | 103.4 | 72.6 | 1.43× | 2379.0 | 2062.3 | 0.0 |
+| soneson-pancreas-e145 | 128.2 | 95.3 | 1.35× | 2153.2 | 1793.6 | 0.0 |
+| soneson-pancreas-e155 | 127.7 | 95.7 | 1.33× | 2150.4 | 1734.6 | 0.0 |
+| Open-7 total / max | 808.0 | 580.8 | 1.39× | 2496.7 | 2062.3 | 0.0 |
 
 ## What's new in v0.9.1
 
