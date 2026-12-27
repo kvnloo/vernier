@@ -1100,12 +1100,20 @@ def _without_barcode(streams: Sequence[Sequence[str]], map_rates: list[float]) -
 
 def _parse_linked(layout: str) -> tuple[list[tuple[int, int]], tuple[int, int] | None]:
     """Barcode spans and UMI span, in template columns, of a layout string from the native fit."""
-    if not layout:
+    if not layout or layout == "?":
         return [], None
     f = layout.split()
-    n_col, shift = int(f[0]), int(f[1])
-    ua, ub = int(f[LINKED_HEAD]), int(f[LINKED_HEAD + 1])
-    at = LINKED_HEAD + 3 + (2 * shift + 1) + 5 * n_col
+    if f[0] == "V2":
+        f = f[1:]
+        n_col, shift = int(f[0]), int(f[1])
+        ua, ub = int(f[LINKED_HEAD]), int(f[LINKED_HEAD + 1])
+        at = LINKED_HEAD + 2 + 3 * n_col
+        n_ver = int(f[at])
+        at += 1 + n_ver * (3 + (2 * shift + 1) + 4 * n_col)
+    else:
+        n_col, shift = int(f[0]), int(f[1])
+        ua, ub = int(f[LINKED_HEAD]), int(f[LINKED_HEAD + 1])
+        at = LINKED_HEAD + 3 + (2 * shift + 1) + 5 * n_col
     spans = []
     n_parts = int(f[at])
     at += 1

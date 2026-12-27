@@ -434,7 +434,7 @@ static inline ShardHeaderMeta read_shard_header(FILE* fp, const std::string& pat
     m.index_sha256 = rd_str(fp, path, 256, hasher);
     m.n_genes = rd_pod<uint32_t>(fp, path, hasher);
     m.n_txs = rd_pod<uint32_t>(fp, path, hasher);
-    m.layout_json = rd_str(fp, path, 65536, hasher);
+    m.layout_json = rd_str(fp, path, 262144, hasher);
     m.source_id = rd_str(fp, path, 4096, hasher);
     m.spot_start = rd_pod<uint64_t>(fp, path, hasher);
     m.spot_end = rd_pod<uint64_t>(fp, path, hasher);

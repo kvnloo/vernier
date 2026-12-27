@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.9.6** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.9.7** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
@@ -30,6 +30,29 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 83.6 s (16 threads) into 3.34 GB (SI) (3,181.0 MiB) on disk, with 4.5×–8.2× lower peak RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.9.7
+
+- **Unified MDL profile-HMM linked barcode decoder (`src/vernier/_native/vernier_linked.hpp`):** Replaces multi-branch split-pool decoding heuristics with one simplex profile-HMM and unified `K = 1..4` MDL version-discovery loop, solving 14/14 synthetic split-pool kit configurations (including 2-version linkers, short linkers, and 35% off-target mixtures) with 0/4 false partner merges and full strict Clang `-Wall -Wextra -Werror` cleanliness.
+- **Full-library twin-primer partner merging & striped-mutex shard safety (`src/vernier/_native/vernier_quant.hpp`):** Merges split-pool oligo-dT / random-hexamer twin wells using variance-stabilized excess-corrected Bhattacharyya distance across the full library (including across `merge` with transitive `cb_remap` collapse and striped-mutex synchronization during parallel shard scans). Under fixed alignment calibration `Direct` and `merge` are bit-exact (`max |dX| = 0.0`, `0/12` split twins); on live Illumina human Parse WT v2/v3 SRA runs with shared `--layout-from` where each shard calibrates its 1,000-read null pilot independently, barcode Jaccard is 0.9995–0.9999 (`bc_umi r` = 0.99997–0.99999).
+- **Open-7 exact parity preserved (16 threads, same VM vs. v0.9.6):** Bit-for-bit identical (`max |dX| = 0.0`, `max |dp| = 0.0`) across all 7 Open-7 droplet/plate libraries (588.0 s -> 584.8 s, peak RSS 2060.8 MB -> 2062.8 MB, 6/7 below 2.0 GiB).
+
+| Metric (paired same-VM benchmark) | v0.9.6 | v0.9.7 |
+|---|---:|---:|
+| Open-7 blind layout recovery (of 7) | 7 | 7 |
+| Open-7 mean barcode Jaccard | 0.608085 | 0.608085 |
+| Open-7 total wall time (s) | 588.0 | 584.8 |
+| Open-7 peak RSS (MB) | 2060.8 | 2062.8 |
+| Split-pool oracle kits solved (of 14) | 11 | 14 |
+| Split-pool partner-merge nulls FP (of 4) | 0 | 0 |
+| Parse WT v2 SRR31111778 obs barcodes | 178530 | 174323 |
+| Parse WT v2 SRR31111778 called cells | 357 | 353 |
+| Parse WT v2 SRR31111778 total UMIs | 632940.50 | 632986.50 |
+| Parse WT v2 SRR31111778 twin splits >=5 | 7822 | 7924 |
+| Parse WT v3 SRR40072493 obs barcodes | 106169 | 117121 |
+| Parse WT v3 SRR40072493 called cells | 518 | 503 |
+| Parse WT v3 SRR40072493 total UMIs | 219967.61 | 218594.33 |
+| Parse WT v3 SRR40072493 twin splits >=5 | 2603 | 2003 |
 
 ## What's new in v0.9.6
 

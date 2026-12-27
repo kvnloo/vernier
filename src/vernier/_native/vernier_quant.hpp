@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include "vernier_source.hpp"
+#include "vernier_linked.hpp"
 #include <atomic>
 #include <tuple>
 #include <mutex>
@@ -2146,7 +2147,8 @@ static inline QuantResult run_native_quantification(
     bool allow_indel_umi,
     int nt,
     bool compute_isoforms = false,
-    const std::vector<uint32_t>& form = {}                   // by gene: 2 x its place (genes that share exons share it) + has an intron
+    const std::vector<uint32_t>& form = {},                  // by gene: 2 x its place (genes that share exons share it) + has an intron
+    LinkedLayout* linked = nullptr
 ) {
     (void)nt;
     double t0 = omp_get_wtime();
@@ -2186,9 +2188,79 @@ static inline QuantResult run_native_quantification(
     qr.umi_m_eff = m_eff;
 
     // 2. Compact Global Barcode Error Correction (2-bit packed uint64_t neighbour probing -> ~24 B/parent CB!)
-    std::unordered_map<uint64_t, uint64_t> cb_remap; // raw cb_pk -> corrected cb_pk (only entries that changed!)
+    std::unordered_map<uint64_t, uint64_t> cb_remap;
+    U64Map partner_map; // raw cb_pk -> corrected cb_pk (only entries that changed!)
     int64_t n_bc_merged = 0;
 
+    if (linked != nullptr && linked->parts.size() >= 2 && !acc.cb_counts.empty()) {
+        // Full-library partner merge on exact whole-library barcode counts (100% read-order, thread, and shard invariant).
+        const size_t P = linked->parts.size();
+        std::vector<size_t> part_lens(P, 0);
+        size_t total_len = 0;
+        bool fixed_parts = true;
+        for (size_t x = 0; x < P; ++x) {
+            if (linked->parts[x].wells.empty()) { fixed_parts = false; break; }
+            part_lens[x] = linked->parts[x].wells[0].seq.size();
+            for (const auto& w : linked->parts[x].wells) if (w.seq.size() != part_lens[x]) { fixed_parts = false; break; }
+            total_len += part_lens[x];
+        }
+        if (fixed_parts && total_len > 0) {
+            struct DecEntry { uint64_t pk; std::vector<int> wt; double cnt; };
+            std::vector<DecEntry> dec;
+            dec.reserve(acc.cb_counts.size());
+            std::vector<int> wt(P);
+            for (const auto& [pk, cnt] : acc.cb_counts) {
+                const std::string s = packed_dna_str(pk, acc.cb_fallback_pool);
+                if (s.size() != total_len) continue;
+                size_t off = 0;
+                bool ok = true;
+                for (size_t x = 0; x < P; ++x) {
+                    uint64_t wkey = 0;
+                    if (!LinkedLayout::pack(s.data() + off, int(part_lens[x]), wkey)) { ok = false; break; }
+                    auto it = linked->parts[x].exact.find(wkey);
+                    if (it == linked->parts[x].exact.end()) { ok = false; break; }
+                    wt[x] = it->second;
+                    off += part_lens[x];
+                }
+                if (ok) dec.push_back({pk, wt, double(cnt)});
+            }
+            std::sort(dec.begin(), dec.end(), [](const DecEntry& a, const DecEntry& b) { return a.wt < b.wt; });
+            std::vector<std::pair<std::vector<int>, double>> tc;
+            tc.reserve(dec.size());
+            for (const auto& d : dec) tc.emplace_back(d.wt, d.cnt);
+            bool any_partner = linked->merge_partners_from_counts(tc);
+            if (!any_partner) {
+                for (const auto& pt : linked->parts)
+                    for (const auto& w : pt.wells)
+                        if (w.same_as >= 0) { any_partner = true; break; }
+            }
+            if (any_partner) {
+                std::vector<std::pair<uint64_t, uint64_t>> partner_moves;
+                for (const auto& d : dec) {
+                    bool moved_any = false;
+                    std::string canon;
+                    canon.reserve(total_len);
+                    for (size_t x = 0; x < P; ++x) {
+                        int g = linked->parts[x].wells[size_t(d.wt[x])].same_as;
+                        if (g >= 0 && g != d.wt[x]) moved_any = true;
+                        canon += linked->parts[x].wells[size_t(g >= 0 ? g : d.wt[x])].seq;
+                    }
+                    if (!moved_any) continue;
+                    uint64_t canon_pk = acc.encode_cb(canon);
+                    if (canon_pk != d.pk) partner_moves.push_back({d.pk, canon_pk});
+                }
+                for (const auto& [src_pk, dst_pk] : partner_moves) {
+                    auto it_s = acc.cb_counts.find(src_pk);
+                    if (it_s != acc.cb_counts.end()) {
+                        acc.cb_counts[dst_pk] += it_s->second;
+                        acc.cb_counts.erase(it_s);
+                    }
+                    cb_remap[src_pk] = dst_pk;
+                    partner_map.put(src_pk, dst_pk);
+                }
+            }
+        }
+    }
     if (whitelist && !whitelist->empty()) {
         std::unordered_set<uint64_t> wl_u64;
         wl_u64.reserve(whitelist->size() * 2);
@@ -2334,11 +2406,24 @@ static inline QuantResult run_native_quantification(
                 parent_mols.resize(parent_id.size());
 
                 std::vector<uint8_t> gene_eq_seen(acc.gene_eq_pool.size(), 0);
+                std::array<std::mutex, 64> mol_mtx;
+                const bool use_partner_lock = (partner_map.size() > 0);
                 acc.for_each_raw_shard(nt, [&](uint32_t, const PackedRec* p, size_t n) {
                     for (const PackedRec* e = p + n; p != e; ++p) {
                         const PackedRec& rec = *p;
                         __atomic_store_n(&gene_eq_seen[rec.g_eq_id], uint8_t(1), __ATOMIC_RELAXED);
-                        if (const uint64_t* ci = child_id.find(rec.cb_pk)) children[static_cast<size_t>(*ci)].mols.push_back(mol_hash(rec));
+                        const uint64_t* pto = use_partner_lock ? partner_map.find(rec.cb_pk) : nullptr;
+                        const uint64_t eff_pk = pto ? *pto : rec.cb_pk;
+                        if (const uint64_t* ci = child_id.find(eff_pk)) {
+                            const size_t cidx = static_cast<size_t>(*ci);
+                            const uint64_t mh = mol_hash(rec);
+                            if (use_partner_lock) {
+                                std::lock_guard<std::mutex> lk(mol_mtx[cidx & 63]);
+                                children[cidx].mols.push_back(mh);
+                            } else {
+                                children[cidx].mols.push_back(mh);
+                            }
+                        }
                     }
                 });
                 // Gene sets, not gene sets per splice label: the labels must not move the primary counts.
@@ -2358,10 +2443,20 @@ static inline QuantResult run_native_quantification(
                     acc.for_each_raw_shard(nt, [&](uint32_t, const PackedRec* p, size_t n) {
                         for (const PackedRec* e = p + n; p != e; ++p) {
                             const PackedRec& rec = *p;
-                            const uint64_t* pi = parent_id.find(rec.cb_pk);
+                            const uint64_t* pto = use_partner_lock ? partner_map.find(rec.cb_pk) : nullptr;
+                            const uint64_t eff_pk = pto ? *pto : rec.cb_pk;
+                            const uint64_t* pi = parent_id.find(eff_pk);
                             if (!pi) continue;
                             const uint64_t mh = mol_hash(rec);
-                            if (child_mol_set.find(mh)) parent_mols[static_cast<size_t>(*pi)].push_back(mh);
+                            if (child_mol_set.find(mh)) {
+                                const size_t pidx = static_cast<size_t>(*pi);
+                                if (use_partner_lock) {
+                                    std::lock_guard<std::mutex> lk(mol_mtx[pidx & 63]);
+                                    parent_mols[pidx].push_back(mh);
+                                } else {
+                                    parent_mols[pidx].push_back(mh);
+                                }
+                            }
                         }
                     });
                     #pragma omp parallel for num_threads(std::max(1, nt)) schedule(dynamic, 64)
@@ -2455,7 +2550,15 @@ static inline QuantResult run_native_quantification(
         //    completed on its own below: its records then arrive in the order (source shard, position in it).
         constexpr uint32_t NS = MolAccumulator::N_SHARDS;
         U64Map remap;
-        for (const auto& [pk, to] : cb_remap) remap.put(pk, to);
+        for (const auto& [pk, to] : cb_remap) {
+            uint64_t cur = to;
+            for (int hop = 0; hop < 16; ++hop) {
+                auto it = cb_remap.find(cur);
+                if (it == cb_remap.end() || it->second == cur || it->second == pk) break;
+                cur = it->second;
+            }
+            if (cur != pk) remap.put(pk, cur);
+        }
         std::unordered_map<uint64_t, uint64_t>().swap(cb_remap);
         std::vector<std::vector<PackedRec>> moved(size_t(NS) * NS);   // [destination * NS + source]
         if (remap.size() > 0) {

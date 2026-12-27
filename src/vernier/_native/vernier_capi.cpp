@@ -1176,8 +1176,9 @@ struct MinHashPilot {
 static void refit_linked(LinkedLayout& linked, std::vector<MinHashPilot>& samples, int nt) {
     MinHashPilot all(LinkedLayout::PILOT);
     for (auto& s : samples) for (const auto& it : s.extract_items()) all.consider_key(it.key, it.seq);
+    const auto reads = all.extract();
     LinkedLayout again;
-    if (again.fit(all.extract(), nt) && again.parts.size() == linked.parts.size()) linked = std::move(again);
+    if (again.fit(reads, nt) && again.parts.size() == linked.parts.size()) linked = std::move(again);
 }
 
 struct SharedSample {
@@ -3841,7 +3842,8 @@ const char* vernier_map_and_quantify_paired_ex(
                 static_cast<uint32_t>(idx.gtf.genes.size()),
                 static_cast<uint32_t>(idx.gtf.transcripts.size()),
                 true, wl.empty() ? nullptr : &wl, true, nt, compute_isoforms != 0,
-                gene_forms(idx.gtf)
+                gene_forms(idx.gtf),
+                is_linked ? &linked : nullptr
             );
         }
         vh->last_obs_blob.clear();
@@ -3912,11 +3914,28 @@ const char* vernier_merge_shards(
             merge_ss3_quant_results(qr_u, qr_i, want_iso ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
             vh->last_qr = std::move(qr_u);
         } else {
+            LinkedLayout merged_linked;
+            bool has_merged_linked = false;
+            if (!combined.layout_json.empty()) {
+                const std::string key_toks[3] = {"\"linked_layout\":\"", "\"anchor_spec\":\"__LINKED__ ", "\"anchor_spec\":\"__LINKED_AS_GIVEN__ "};
+                for (const auto& key_tok : key_toks) {
+                    const size_t kpos = combined.layout_json.find(key_tok);
+                    if (kpos == std::string::npos) continue;
+                    size_t p = kpos + key_tok.size();
+                    std::string val;
+                    while (p < combined.layout_json.size() && combined.layout_json[p] != '"') {
+                        if (combined.layout_json[p] == '\\' && p + 1 < combined.layout_json.size()) { ++p; }
+                        val.push_back(combined.layout_json[p++]);
+                    }
+                    if (!val.empty() && merged_linked.parse(val)) { has_merged_linked = true; break; }
+                }
+            }
             vh->last_qr = run_native_quantification(
                 mol_acc,
                 static_cast<uint32_t>(idx.gtf.genes.size()),
                 static_cast<uint32_t>(idx.gtf.transcripts.size()),
-                true, wl.empty() ? nullptr : &wl, true, nt, want_iso, gene_forms(idx.gtf)
+                true, wl.empty() ? nullptr : &wl, true, nt, want_iso, gene_forms(idx.gtf),
+                has_merged_linked ? &merged_linked : nullptr
             );
         }
         vh->last_obs_blob.clear();

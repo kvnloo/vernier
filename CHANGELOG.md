@@ -2,6 +2,14 @@
 
 All notable changes to VERNIER. Historical v0.4.x–v0.5.1 numbers come from [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.5.2+ deltas come from the release verification tables and release notes.
 
+## v0.9.7 (2026-12-27)
+
+### Split-Pool Linked Barcode Decoding & Partner Merging
+- **Unified MDL profile-HMM linked decoder (`src/vernier/_native/vernier_linked.hpp`):** Rebuilt split-pool linked barcode discovery and alignment around a simplex profile-HMM with a unified `K = 1..4` MDL version loop, exact backward-suffix early-break fast-path bounds, fixed/variable structure alignment for multi-version linkers, path-compressed acyclic `same_as` parsing, and full strict Clang `-Wall -Wextra -Werror` cleanliness.
+- **Full-library twin-primer partner merging (`src/vernier/_native/vernier_quant.hpp`, `vernier_capi.cpp`, `vernier_shard.hpp`, `chemistry.py`):** Added variance-stabilized excess-corrected Bhattacharyya partner-well merging across full libraries and `merge`, transitive `cb_remap` collapse across whitelist and LBF correction, and striped-mutex synchronization (`std::array<std::mutex, 64>`) during parallel partner-mapped LBF shard scans.
+- **Direct vs. `merge` parity:** Bit-exact (`max |dX| = 0.0`, `0/12` split twins) under fixed alignment calibration; `obs_jac = 0.9995`–`0.9999` (`bc_umi r = 0.99997`–`0.99999`) on live Illumina human Parse WT v2/v3 SRA runs (`--layout-from`) where each shard calibrates its 1,000-read null pilot independently.
+- **Verification:** Added `tests/native/check_linked_asan.cpp`, `tests/native/check_partner_lbf_race.cpp`, `tests/test_v094_linked_hmm_oracle.py`, `tests/test_v094_r2_audit_fixes.py`, and `tests/test_v094_r3_audit_fixes.py`.
+
 ## v0.9.6 (2026-12-27)
 
 ### Quantification & Paralog Resolution
