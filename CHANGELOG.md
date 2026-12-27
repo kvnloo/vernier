@@ -2,6 +2,14 @@
 
 All notable changes to VERNIER. Historical v0.4.x–v0.5.1 numbers come from [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.5.2+ deltas come from the release verification tables and release notes.
 
+## v0.9.6 (2026-12-27)
+
+### Quantification & Paralog Resolution
+- **Zero-extra-leakage pure-tie paralog EM (`src/vernier/_native/vernier_quant.hpp`):** In `solve_cell_em_squarem`, connected equivalence components that contain any cell-intrinsic unique read retain uniform initialization so pure EM converges without adding leakage onto unexpressed paralogs. Unidentifiable pure-tie components spanning distinct genomic loci initialize proportionally to whole-library unique-cell prevalence (`1 + lib_uniq_cells[g]`), normalized per connected component to its own read mass.
+- **Bounded per-shard transient memory:** Added `on_end` shard callback to `MolAccumulator::for_each_raw_shard` to deduplicate, accumulate into `lib_uniq_cells`, and immediately free each shard's unique `(cell, gene)` vector upon shard completion.
+- **Smart-seq3 diagnostic dedup (`src/vernier/_native/vernier_capi.cpp`):** Deduplicated `unlike_genome_cells` in `merge_ss3_quant_results` using `std::max` instead of double-counting across UMI and internal passes.
+- **Verification:** Added `tests/test_v096_zero_leak_paralog_em.py` and `tests/test_v096_audit_fixes.py` covering pure-tie paralog tie-breaking, spill/shuffle/`merge_shards` parity, multi-component SQUAREM independence, Smart-seq3 `unlike_genome_cells` deduplication, same-locus neutrality, and opposing-prior invariance.
+
 ## v0.9.5 (2026-12-27)
 
 ### Performance & Memory

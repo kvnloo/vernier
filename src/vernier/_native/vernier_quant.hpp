@@ -496,8 +496,8 @@ struct MolAccumulator {
     }
 
     // Run f(shard, records, n) over all raw records, several shards at a time, in pieces of a few MB.
-    template <typename F>
-    void for_each_raw_shard(int nt, F&& f) const {
+    template <class F, class End>
+    void for_each_raw_shard(int nt, F&& f, End&& on_end) const {
         (void)nt;
         std::exception_ptr err = nullptr;
         #pragma omp parallel num_threads(std::max(1, std::min<int>(nt, N_SHARDS)))
@@ -506,8 +506,15 @@ struct MolAccumulator {
             #pragma omp for schedule(dynamic, 1)
             for (uint32_t sh = 0; sh < N_SHARDS; ++sh) {
                 try {
-                    if (!spilled) { f(sh, shard_bufs[sh].data(), shard_bufs[sh].size()); continue; }
-                    if (shard_paths[sh].empty() || shard_disk_recs[sh] == 0) continue;
+                    if (!spilled) {
+                        f(sh, shard_bufs[sh].data(), shard_bufs[sh].size());
+                        on_end(sh);
+                        continue;
+                    }
+                    if (shard_paths[sh].empty() || shard_disk_recs[sh] == 0) {
+                        on_end(sh);
+                        continue;
+                    }
                     const std::unique_ptr<FILE, FileCloser> file(std::fopen(shard_paths[sh].c_str(), "rb"));
                     if (!file) throw std::runtime_error("Cannot open VERNIER raw spill shard for read: " + shard_paths[sh]);
                     if (buf.empty()) buf.resize(65536);
@@ -518,6 +525,7 @@ struct MolAccumulator {
                         f(sh, buf.data(), n);
                         left -= n;
                     }
+                    on_end(sh);
                 } catch (...) {
                     #pragma omp critical(vernier_shard_err)
                     { if (!err) err = std::current_exception(); }
@@ -526,7 +534,10 @@ struct MolAccumulator {
         }
         if (err) std::rethrow_exception(err);
     }
-
+    template <class F>
+    void for_each_raw_shard(int nt, F&& f) const {
+        for_each_raw_shard(nt, std::forward<F>(f), [](uint32_t) {});
+    }
     // Load all records of raw shard `sh` into `out` (zero-copy move if in-memory, fread if spilled)
     void read_raw_shard(uint32_t sh, std::vector<PackedRec>& out) const {
         if (!spilled) {
@@ -598,7 +609,9 @@ static inline void solve_cell_em_squarem(
     std::vector<std::pair<uint32_t, double>>& out_counts,
     std::unordered_map<uint32_t, double>& out_theta,
     double tol = 1e-3,
-    int max_iter = 200
+    int max_iter = 200,
+    const std::vector<uint64_t>* lib_uniq_cells = nullptr,
+    const std::vector<uint32_t>* gene_form = nullptr
 ) {
     out_counts.clear();
     out_theta.clear();
@@ -647,6 +660,61 @@ static inline void solve_cell_em_squarem(
     if (tot <= 0.0) return;
 
     std::vector<double> theta(G, 1.0 / double(G));
+    // Zero-leakage unidentifiable-tie symmetry breaking:
+    // Any equivalence component with cell-intrinsic unique evidence keeps uniform initialization (so pure EM
+    // converges to exact 0.000% leakage onto unexpressed paralogs regardless of library prevalence).
+    // Only unidentifiable pure-tie components (0 unique reads in this cell for any member) spanning distinct
+    // genomic loci initialize proportionally to local whole-library unique-cell prevalence `1 + lib_uniq_cells[g]`.
+    if (lib_uniq_cells != nullptr && !lib_uniq_cells->empty()) {
+        std::vector<uint32_t> comp(G);
+        for (size_t i = 0; i < G; ++i) comp[i] = static_cast<uint32_t>(i);
+        auto find_c = [&](uint32_t x) {
+            while (comp[x] != x) { comp[x] = comp[comp[x]]; x = comp[x]; }
+            return x;
+        };
+        std::vector<uint8_t> has_uniq(G, 0);
+        for (const auto& [idxs, wv, c] : items) {
+            if (c <= 0.0 || idxs.empty()) continue;
+            if (idxs.size() == 1) { has_uniq[idxs[0]] = 1; continue; }
+            const uint32_t r0 = find_c(idxs[0]);
+            for (size_t j = 1; j < idxs.size(); ++j) comp[find_c(idxs[j])] = r0;
+        }
+        std::vector<uint8_t> comp_has_uniq(G, 0), comp_multi_locus(G, 0);
+        std::vector<uint32_t> comp_locus(G, UINT32_MAX);
+        for (size_t i = 0; i < G; ++i) {
+            const uint32_t r = find_c(static_cast<uint32_t>(i));
+            if (has_uniq[i]) comp_has_uniq[r] = 1;
+            if (gene_form && genes_set[i] < gene_form->size()) {
+                const uint32_t loc = (*gene_form)[genes_set[i]] >> 1;
+                if (comp_locus[r] == UINT32_MAX) comp_locus[r] = loc;
+                else if (comp_locus[r] != loc) comp_multi_locus[r] = 1;
+            } else {
+                comp_multi_locus[r] = 1;
+            }
+        }
+        std::vector<double> comp_reads(G, 0.0), raw_w(G, 1.0), comp_wsum(G, 0.0);
+        for (const auto& [idxs, wv, c] : items) {
+            if (c <= 0.0 || idxs.empty()) continue;
+            comp_reads[find_c(idxs[0])] += c;
+        }
+        for (size_t i = 0; i < G; ++i) {
+            const uint32_t r = find_c(static_cast<uint32_t>(i));
+            const uint32_t g = genes_set[i];
+            if (!comp_has_uniq[r] && comp_multi_locus[r] && g < lib_uniq_cells->size()) {
+                raw_w[i] = 1.0 + double((*lib_uniq_cells)[g]);
+            }
+            comp_wsum[r] += raw_w[i];
+        }
+        double th_sum = 0.0;
+        for (size_t i = 0; i < G; ++i) {
+            const uint32_t r = find_c(static_cast<uint32_t>(i));
+            theta[i] = (comp_wsum[r] > 0.0 && comp_reads[r] > 0.0)
+                ? (comp_reads[r] * (raw_w[i] / comp_wsum[r]))
+                : raw_w[i];
+            th_sum += theta[i];
+        }
+        if (th_sum > 0.0) for (double& v : theta) v /= th_sum;
+    }
     const double inv_denom = 1.0 / tot;
 
     auto loglik = [&](const std::vector<double>& th) -> double {
@@ -2530,16 +2598,37 @@ static inline QuantResult run_native_quantification(
         // expressed: unspliced copies of genes rarely are. The library says how rarely, by the share of its single-exon genes,
         // and of its spliced ones, that have any read of their own.
         std::vector<double> usual(n_genes, 1.0);
-        if (form.size() == n_genes) {
+        std::vector<uint64_t> lib_uniq_cells(n_genes, 0);
+        {
             std::vector<uint8_t> own(n_genes, 0);
             std::vector<uint64_t> reads(acc.gene_eq_pool.size(), 0);           // that suit each set of genes
-            acc.for_each_raw_shard(nt, [&](uint32_t, const PackedRec* r, size_t n) {
+            std::vector<std::vector<std::pair<uint64_t, uint32_t>>> shard_uniq(MolAccumulator::N_SHARDS);
+            std::vector<size_t> shard_compact_at(MolAccumulator::N_SHARDS, 131072U);
+            acc.for_each_raw_shard(nt, [&](uint32_t sh, const PackedRec* r, size_t n) {
+                auto& uniq_pairs = shard_uniq[sh];
+                size_t& compact_at = shard_compact_at[sh];
                 for (size_t i = 0; i < n; ++i) {
                     const auto& g = acc.gene_eq_pool[r[i].g_eq_id];
                     if (g.size() > 1) __atomic_fetch_add(&reads[r[i].g_eq_id], uint64_t(1), __ATOMIC_RELAXED);
-                    else if (g.size() == 1 && SourceTest::kept(r[i].evidence(), allele[g[0]], 0.5)) __atomic_store_n(&own[g[0]], uint8_t(1), __ATOMIC_RELAXED);
+                    else if (g.size() == 1 && SourceTest::kept(r[i].evidence(), allele[g[0]], 0.5)) {
+                        __atomic_store_n(&own[g[0]], uint8_t(1), __ATOMIC_RELAXED);
+                        uniq_pairs.push_back({r[i].cb_pk, g[0]});
+                        if (uniq_pairs.size() >= compact_at) {
+                            std::sort(uniq_pairs.begin(), uniq_pairs.end());
+                            uniq_pairs.erase(std::unique(uniq_pairs.begin(), uniq_pairs.end()), uniq_pairs.end());
+                            compact_at = std::max<size_t>(131072U, uniq_pairs.size() * 2U);
+                        }
+                    }
                 }
+            }, [&](uint32_t sh) {
+                auto& uniq_pairs = shard_uniq[sh];
+                if (uniq_pairs.empty()) return;
+                std::sort(uniq_pairs.begin(), uniq_pairs.end());
+                uniq_pairs.erase(std::unique(uniq_pairs.begin(), uniq_pairs.end()), uniq_pairs.end());
+                for (const auto& [cb, gi] : uniq_pairs) __atomic_fetch_add(&lib_uniq_cells[gi], uint64_t(1), __ATOMIC_RELAXED);
+                std::vector<std::pair<uint64_t, uint32_t>>().swap(uniq_pairs);
             });
+            if (form.size() == n_genes) {
             // A copy lies elsewhere than its parent. A gene annotated as one exon whose reads suit a spliced gene in the same
             // place (the constant segments of immunoglobulins), more often than one elsewhere, is no copy.
             std::vector<uint64_t> here(n_genes, 0), elsewhere(n_genes, 0);
@@ -2553,6 +2642,7 @@ static inline QuantResult run_native_quantification(
             for (size_t g = 0; g < n_genes; ++g) { genes[spliced(g)] += 1.0; seen[spliced(g)] += own[g]; }
             const double share[2] = {seen[0] / genes[0], seen[1] / genes[1]};
             for (size_t g = 0; g < n_genes; ++g) usual[g] = share[spliced(g)] / std::max(share[0], share[1]);
+            }
         }
 
         // 4. Bucket-by-Bucket Parallel Per-Cell UMI Dedup + SQUAREM EM + Direct CSR Assembly!
@@ -3031,7 +3121,7 @@ static inline QuantResult run_native_quantification(
 
                 std::vector<std::pair<uint32_t, double>> g_tot, t_tot;
                 std::unordered_map<uint32_t, double> theta_g, theta_t;
-                solve_cell_em_squarem(g_em_items, g_tot, theta_g);
+                solve_cell_em_squarem(g_em_items, g_tot, theta_g, 1e-3, 200, &lib_uniq_cells, form.size() == n_genes ? &form : nullptr);
                 if (compute_isoforms && !eq_tx.empty()) {
                     std::vector<EqItem> tx_items; tx_items.reserve(eq_tx.size());
                     for (const auto& [gv, c] : eq_tx) tx_items.push_back({gv, c, {}});

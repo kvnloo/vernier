@@ -1703,7 +1703,7 @@ static inline void merge_ss3_quant_results(
     merged.n_oversaturated_entries = qr_umi.n_oversaturated_entries;
     merged.used_disk_spill = qr_umi.used_disk_spill || qr_int.used_disk_spill;
     for (int k = 0; k < 3; ++k) merged.unlike[k] = qr_umi.unlike[k];
-    merged.unlike_cells = qr_umi.unlike_cells + qr_int.unlike_cells;
+    merged.unlike_cells = std::max(qr_umi.unlike_cells, qr_int.unlike_cells);
     qr_umi = std::move(merged);
 }
 

@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.9.5** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.9.6** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
@@ -30,6 +30,27 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 83.6 s (16 threads) into 3.34 GB (SI) (3,181.0 MiB) on disk, with 4.5×–8.2× lower peak RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.9.6
+
+- **Zero-extra-leakage paralog tie-breaking EM (`src/vernier/_native/vernier_quant.hpp`):** Any equivalence component with cell-intrinsic unique evidence keeps uniform initialization (so pure EM converges asymptotically to 0.000% leakage onto unexpressed paralogs regardless of library prevalence). Only unidentifiable pure-tie components (zero unique reads for every member in that cell) spanning distinct genomic loci initialize proportionally to whole-library unique-cell prevalence (`1 + lib_uniq_cells[g]`), normalized per component to each component's read mass.
+- **Immediate per-shard unique-pair cleanup & Smart-seq3 diagnostic dedup:** Deduplicates and frees each raw shard's unique `(cell, gene)` vector immediately upon shard completion, bounding transient memory on disk-spilled runs, and deduplicates `unlike_genome_cells` across Smart-seq3 UMI and internal passes.
+- **Paired real-library impact (16 threads, same VM vs. v0.9.5):** Recovers +48.6% more `mt-Atp6` UMIs on mouse pancreas E14.5 and +41.7% on E15.5 while cutting exact 50/50 pure-tie cells by 90.7%–91.1% and lowering `Rpl19-ps11` pseudogene counts, raising Open-7 mean barcode Jaccard from 0.596678 to 0.608085 with matching wall time (582.5 s -> 581.7 s) and peak RSS (2064.4 MB -> 2064.0 MB; 6/7 below 2.0 GiB).
+
+| Metric (16 threads, same VM) | v0.9.5 | v0.9.6 |
+|---|---:|---:|
+| Open-7 blind layout recovery (of 7) | 7 | 7 |
+| Open-7 mean barcode Jaccard | 0.596678 | 0.608085 |
+| Open-7 total wall time (s) | 582.5 | 581.7 |
+| Open-7 peak RSS (MB) | 2064.4 | 2064.0 |
+| Mouse pancreas E14.5 mt-Atp6 UMIs | 73237.5 | 108837.5 |
+| Mouse pancreas E14.5 mt-Atp6 share | 0.4118 | 0.6558 |
+| Mouse pancreas E14.5 exact 50/50 ties | 11436 | 1067 |
+| Mouse pancreas E14.5 Rpl19-ps11 UMIs | 1663.0 | 1614.4 |
+| Mouse pancreas E15.5 mt-Atp6 UMIs | 70871.6 | 100417.1 |
+| Mouse pancreas E15.5 mt-Atp6 share | 0.4304 | 0.6401 |
+| Mouse pancreas E15.5 exact 50/50 ties | 11812 | 1047 |
+| Mouse pancreas E15.5 Rpl19-ps11 UMIs | 2247.0 | 2175.1 |
 
 ## What's new in v0.9.5
 
